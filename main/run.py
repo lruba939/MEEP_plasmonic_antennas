@@ -83,21 +83,21 @@ def run():
     parser.add_argument(
         "--gapsize",
         type=int,
-        default=None,
+        default=8,
         help="Gap size for antenna in nanometers."
     )
 
     parser.add_argument(
         "--height",
         type=int,
-        default=None,
+        default=30,
         help="Height of antenna in nanometers."
     )
 
     parser.add_argument(
         "--length",
         type=float,
-        default=None,
+        default=86.6,
         help="Length of antenna in nanometers."
     )
 
