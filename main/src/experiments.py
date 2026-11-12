@@ -21,7 +21,9 @@ def bowtie_substrate_experiment(
     empty_from_cache=None,
     substrate_from_cache=None,
     antenna_from_cache=None,
-    gap_size=6,
+    gap_size=8,
+    height=30,
+    antenna_length=86.6,
     ):
     # =====================================================
     config = SimulationConfig()
@@ -41,8 +43,8 @@ def bowtie_substrate_experiment(
     # =====================================================
     Top = BowTieEquilateral(
         gap=gap/xm,
-        length=86.6/xm, # <- to have about 100 nm in width
-        thickness=30/xm,
+        length=antenna_length/xm, # <- to have about 100 nm in width
+        thickness=height/xm,
         radius=5/xm,
         material_name=antenna_material,
         z_offset=0.0
@@ -52,7 +54,7 @@ def bowtie_substrate_experiment(
         width=800/xm,
         thickness=100/xm,
         material_name=material_name,
-        z_offset=-(30/2.0+100/2.0)/xm,
+        z_offset=-(height/2.0+100/2.0)/xm,
         radius=0/xm,
     )
 
@@ -95,6 +97,7 @@ def bowtie_substrate_experiment(
     sim_empty = mp.Simulation(
         cell_size=cell,
         boundary_layers=[mp.PML(config.pml)],
+        # default_material=SiO2, # MEDIUM
         geometry=[],
         sources=make_source(config),
         resolution = config.resolution,
@@ -105,6 +108,7 @@ def bowtie_substrate_experiment(
     sim_substrate = mp.Simulation(
         cell_size=cell,
         boundary_layers=[mp.PML(config.pml)],
+        # default_material=SiO2, # MEDIUM
         geometry=geometry_substrate,
         sources=make_source(config),
         resolution = config.resolution,
@@ -115,6 +119,7 @@ def bowtie_substrate_experiment(
     sim_antenna = mp.Simulation(
         cell_size=cell,
         boundary_layers=[mp.PML(config.pml)],
+        # default_material=SiO2, # MEDIUM
         geometry=geometry_antenna,
         sources=make_source(config),
         resolution = config.resolution,

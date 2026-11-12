@@ -1,4 +1,5 @@
 import meep as mp
+from meep.materials import *
 import numpy as np
 
 def make_cell(x=None, y=None, z=None, config=None):
@@ -128,6 +129,7 @@ def clear_edges_bowtie(points, antenna, overshoot=0.01):
             mp.Prism(
                 air_triangle,
                 height=h,
+                # material=SiO2,  # MEDIUM
                 material=mp.air,
                 center=mp.Vector3(centroid[0], centroid[1], z)
             )
@@ -228,6 +230,7 @@ def clear_rectangle_corners(points, antenna):
             mp.Prism(
                 triangle,
                 height=h,
+                material=SiO2,  # MEDIUM
                 material=mp.air,
                 center=mp.Vector3(tx, ty, z)
             )

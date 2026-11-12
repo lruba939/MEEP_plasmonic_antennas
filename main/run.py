@@ -87,6 +87,20 @@ def run():
         help="Gap size for antenna in nanometers."
     )
 
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=None,
+        help="Height of antenna in nanometers."
+    )
+
+    parser.add_argument(
+        "--length",
+        type=float,
+        default=None,
+        help="Length of antenna in nanometers."
+    )
+
     args = parser.parse_args()
 
     # =====================================================
@@ -128,7 +142,9 @@ def run():
         empty_from_cache=args.empty_cache,
         substrate_from_cache=args.substrate_cache,
         antenna_from_cache=args.antenna_cache,
-        gap_size=args.gapsize
+        gap_size=args.gapsize,
+        height=args.height,
+        antenna_length=args.length,
     )
 
 
