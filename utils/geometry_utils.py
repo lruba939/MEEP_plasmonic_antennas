@@ -230,7 +230,7 @@ def clear_rectangle_corners(points, antenna):
             mp.Prism(
                 triangle,
                 height=h,
-                material=SiO2,  # MEDIUM
+                # material=SiO2,  # MEDIUM
                 material=mp.air,
                 center=mp.Vector3(tx, ty, z)
             )
