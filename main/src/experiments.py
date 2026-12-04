@@ -24,11 +24,12 @@ def bowtie_substrate_experiment(
     gap_size=8,
     height=30,
     antenna_length=86.6,
+    resolution=500,
     ):
     # =====================================================
     config = SimulationConfig()
 
-    config.resolution = 500
+    config.resolution = resolution
     config.sim_time = 28000 / xm
     config.sim_time_step = 100 / xm
 

@@ -101,6 +101,13 @@ def run():
         help="Length of antenna in nanometers."
     )
 
+    parser.add_argument(
+        "--resolution",
+        type=float,
+        default=500,
+        help="Resolution of simulation in px/um."
+    )
+
     args = parser.parse_args()
 
     # =====================================================
@@ -145,6 +152,7 @@ def run():
         gap_size=args.gapsize,
         height=args.height,
         antenna_length=args.length,
+        resolution=args.resolution,
     )
 
 
