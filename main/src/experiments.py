@@ -25,6 +25,9 @@ def bowtie_substrate_experiment(
     height=30,
     antenna_length=86.6,
     resolution=500,
+    substrate_length=800,
+    substrate_width=800,
+    substrate_thickness=100,
     ):
     # =====================================================
     config = SimulationConfig()
@@ -51,11 +54,11 @@ def bowtie_substrate_experiment(
         z_offset=0.0
     )
     substrate = Bar(
-        length=800/xm,
-        width=800/xm,
-        thickness=100/xm,
+        length=substrate_length/xm,
+        width=substrate_width/xm,
+        thickness=substrate_thickness/xm,
         material_name=material_name,
-        z_offset=-(height/2.0+100/2.0)/xm,
+        z_offset=-(height/2.0+substrate_thickness/2.0)/xm,
         radius=0/xm,
     )
 

@@ -108,6 +108,27 @@ def run():
         help="Resolution of simulation in px/um."
     )
 
+    parser.add_argument(
+        "--substrate_length",
+        type=float,
+        default=800,
+        help="Length of substrate in nanometers."
+    )
+
+    parser.add_argument(
+        "--substrate_width",
+        type=float,
+        default=800,
+        help="Width of substrate in nanometers."
+    )
+
+    parser.add_argument(
+        "--substrate_thickness",
+        type=float,
+        default=100,
+        help="Thickness of substrate in nanometers."
+    )
+
     args = parser.parse_args()
 
     # =====================================================
