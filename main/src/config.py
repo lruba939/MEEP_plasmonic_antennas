@@ -39,9 +39,14 @@ class SimulationConfig:
         ]
 
         # =====================================================
+        # PATHS
+        # =====================================================
+        self.path_to_save           =   "results/"
+        self.empty_reference_path = os.path.join(self.path_to_save, "EMPTY_REFERENCE")
+
+        # =====================================================
         # CELL
         # =====================================================
-
         self.pml = 100/xm
         self.pad = 100/xm
 
@@ -54,7 +59,6 @@ class SimulationConfig:
         # =====================================================
         # SOURCE
         # =====================================================
-
         self.src_type = "gaussian"  # "continuous" or "gaussian"
         self.src_is_integrated = True # if source overlaps with PML regions use True
         self.lambda0 = 8100 / xm
@@ -80,14 +84,15 @@ class SimulationConfig:
         self.nfreq = 500
         self.z_reflection = 35.0 / xm
         self.z_transmission = -15.0 / xm
+        self.x_flux_monitor = self.cell_size[0]
+        self.y_flux_monitor = self.cell_size[1]
 
         # =====================================================
-        # ANIMATIONS
+        # PLOTS AND ANIMATIONS
         # =====================================================
         self.IMG_CLOSE = True
-        self.animations_fps         =   15
-        self.path_to_save           =   "results/"
-        self.animations_folder_path =   os.path.join(self.path_to_save, "animations")
+        self.animations_fps = 8
+
 
     # --------------------------------------------------------
 

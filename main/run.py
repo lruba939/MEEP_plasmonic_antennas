@@ -1,35 +1,186 @@
-import sys, os, meep
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from html import parser
+import os
+import sys
+import argparse
+import meep
+
+sys.path.append(
+    os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__),
+            ".."
+        )
+    )
+)
 
 from src.experiments import *
 
+
 def run():
+
     meep.Simulation.eps_averaging = False
-    
-    # default values
-    mode = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-    material_name = sys.argv[2] if len(sys.argv) > 2 else "air"
 
-    if mode == 1:
-        bowtie_substrate_experiment(material_name)
+    # =====================================================
+    # CLI arguments
+    # =====================================================
 
-    elif mode == 2:
-        bowtie_substrate_experiment_LT(material_name)
+    parser = argparse.ArgumentParser(
+    description="Run MEEP plasmonic antenna experiments.",
+    epilog="""
+    Examples:
 
-    elif mode == 3:
-        bowtie_substrate_experiment_MIR(material_name)
+        python main/run.py --experiment=bowtie_substrate --substrate=Au
 
-    elif mode == 4:
-        bowtie_substrate_ONLY_experiment(material_name)
+        mpirun -np 24 python main/run.py --experiment=bowtie_substrate --substrate=SiO2 --comment="Testing new source position"
 
-    elif mode == 5:
-        after_hpc_redraw(material_name)
+        mpirun -np 48 python main/run.py --experiment=bowtie_mir --substrate=Au --antmat=W --empty_cache="results/bowtie__lam-660__gap-6__L-87__T-30__R-5__ant-Au__sub-Au__15/cache/empty/"
+        """,
+    formatter_class=argparse.RawDescriptionHelpFormatter
+    )
 
-    elif mode == 6:
-        bowtie_big_substrate_experiment(material_name)
-    
-    else:
-        print("Invalid mode. Please choose a mode between 1 and 6.")
+    parser.add_argument(
+        "--experiment",
+        required=True,
+        help="Experiment name"
+    )
+
+    parser.add_argument(
+        "--substrate",
+        default="air",
+        help="Substrate material"
+    )
+
+    parser.add_argument(
+        "--antmat",
+        default="Au",
+        help="Antenna material"
+    )
+
+    parser.add_argument(
+        "--comment",
+        default=None,
+        help="Optional comment stored in experiment.txt"
+    )
+
+    parser.add_argument(
+        "--empty_cache",
+        default=None,
+        help="Path to cache/empty directory. If None, run simulation."
+    )
+
+    parser.add_argument(
+        "--substrate_cache",
+        default=None,
+        help="Path to cache/substrate directory. If None, run simulation."
+    )
+
+    parser.add_argument(
+        "--antenna_cache",
+        default=None,
+        help="Path to cache/antenna directory. If None, run simulation."
+    )
+
+    parser.add_argument(
+        "--gapsize",
+        type=int,
+        default=8,
+        help="Gap size for antenna in nanometers."
+    )
+
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=30,
+        help="Height of antenna in nanometers."
+    )
+
+    parser.add_argument(
+        "--length",
+        type=float,
+        default=86.6,
+        help="Length of antenna in nanometers."
+    )
+
+    parser.add_argument(
+        "--resolution",
+        type=float,
+        default=500,
+        help="Resolution of simulation in px/um."
+    )
+
+    parser.add_argument(
+        "--substrate_length",
+        type=float,
+        default=800,
+        help="Length of substrate in nanometers."
+    )
+
+    parser.add_argument(
+        "--substrate_width",
+        type=float,
+        default=800,
+        help="Width of substrate in nanometers."
+    )
+
+    parser.add_argument(
+        "--substrate_thickness",
+        type=float,
+        default=100,
+        help="Thickness of substrate in nanometers."
+    )
+
+    args = parser.parse_args()
+
+    # =====================================================
+    # Available experiments
+    # =====================================================
+
+    experiments = {
+        "bowtie_substrate": bowtie_substrate_experiment,
+        "bowtie_substrate_in_PML": bowtie_substrate_in_PML_experiment,
+        "bowtie_substrate_Z_in_absorber": bowtie_substrate_Z_in_absorber_experiment,
+        "bowtie_lt": bowtie_substrate_experiment_LT,
+        "bowtie_mir": bowtie_substrate_experiment_MIR,
+        "bowtie_only": bowtie_substrate_ONLY_experiment,
+        "redraw": after_hpc_redraw,
+        "bowtie_big_substrate": bowtie_big_substrate_experiment,
+    }
+
+    if args.experiment not in experiments:
+
+        print("\nAvailable experiments:\n")
+
+        for name in experiments:
+            print(f"  {name}")
+
+        raise ValueError(
+            f"\nUnknown experiment: {args.experiment}"
+        )
+
+    print("=" * 60)
+    print(f"Experiment : {args.experiment}")
+    print(f"Substrate  : {args.substrate}")
+    print(f"Comment    : {args.comment}")
+    print("=" * 60)
+
+    experiments[args.experiment](
+        args.substrate,
+        antenna_material=args.antmat,
+        COMMENT=args.comment,
+        empty_from_cache=args.empty_cache,
+        substrate_from_cache=args.substrate_cache,
+        antenna_from_cache=args.antenna_cache,
+        gap_size=args.gapsize,
+        height=args.height,
+        antenna_length=args.length,
+        resolution=args.resolution,
+    )
+
 
 if __name__ == "__main__":
     run()
+
+    mp.all_wait()
+
+    if mp.am_master():
+        print("\nEND\n")

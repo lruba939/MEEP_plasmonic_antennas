@@ -6,17 +6,25 @@ from meep.materials import Au, Ti, SiO2, Pd
 # --------------------------------------------------------
 # MAIN LOGGER FUNCTION
 # --------------------------------------------------------
-
-def save_and_show_config(config, antenna):
+def save_and_show_config(
+        config,
+        antenna,
+        COMMENT=None,
+        empty_cache=None,
+        substrate_cache=None,
+        antenna_cache=None,
+    ):
     show_experiment(config, antenna)
-    save_experiment(config, antenna)
+    save_experiment(config, antenna, COMMENT=COMMENT,
+                    empty_cache=empty_cache,
+                    substrate_cache=substrate_cache,
+                    antenna_cache=antenna_cache)
     append_time_to_file(config, prefix="Start time: ")
     return 0
 
 # --------------------------------------------------------
 # MATERIAL NAME RESOLVER
 # --------------------------------------------------------
-
 def _format_value(value):
     
     # ---- Symmetries
@@ -65,7 +73,6 @@ def _format_value(value):
 # --------------------------------------------------------
 # SHOW
 # --------------------------------------------------------
-
 def show_experiment(config, antennas):
     if mp.am_master():
         print("\n\n#################################")
@@ -107,19 +114,42 @@ def show_experiment(config, antennas):
 # --------------------------------------------------------
 # SAVE
 # --------------------------------------------------------
-
-def save_experiment(config, antennas, filename=None):
+def save_experiment(
+        config,
+        antennas,
+        filename=None,
+        COMMENT=None,
+        empty_cache=None,
+        substrate_cache=None,
+        antenna_cache=None
+    ):
     if mp.am_master():
         if filename is None:
             filename = os.path.join(config.path_to_save, "experiment.txt")
 
         os.makedirs(config.path_to_save, exist_ok=True)
-        os.makedirs(config.animations_folder_path, exist_ok=True)
+        # os.makedirs(config.animations_folder_path, exist_ok=True)
 
+        def cache_status(path):
+            return "COMPUTED" if path is None else f"LOADED FROM\n{path}"
+        
         if not isinstance(antennas, (list, tuple)):
             antennas = [antennas]
 
         with open(filename, "w") as f:
+            # ---- Comment ----
+            if COMMENT is None:
+                COMMENT = "No comment"
+            f.write("#################################\n")
+            f.write("COMMENT\n")
+            f.write("#################################\n")
+            f.write(f"{COMMENT}\n")
+            f.write("#################################\n")
+            f.write("CACHE\n")
+            f.write("-" * 60 + "\n\n")
+            f.write(f"EMPTY:\n{cache_status(empty_cache)}\n\n")
+            f.write(f"SUBSTRATE:\n{cache_status(substrate_cache)}\n\n")
+            f.write(f"ANTENNA:\n{cache_status(antenna_cache)}\n\n")
 
             f.write("\n\n#################################\n")
             f.write("EXPERIMENT CONFIGURATION\n")

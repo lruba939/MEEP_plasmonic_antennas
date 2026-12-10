@@ -2,9 +2,21 @@ import meep as mp
 from meep.materials import *
 import numpy as np
 import os
-from utils.logger import append_time_to_file
+import json
 
 from visualization.plotter import *
+
+from utils.logger import append_time_to_file
+
+from utils.sys_utils import *
+
+from utils.enhancement import *
+
+from utils.simulation.cache import *
+from utils.simulation.trl import *
+from utils.simulation.scattering import *
+from utils.simulation.gap_dft import *
+
 # !!!!!!!!! ---> from main.src.simulation import * # CANT IMPORT DUE TO CIRCULAR DEPENDENCY
 
 def get_materials_dict(material_name=None):
@@ -45,6 +57,8 @@ def get_materials_dict(material_name=None):
         "Pt": Pt,
         "Ti": Ti,
         "W": W,
+        # custom materials
+        "n1k05": custom_nk_material(1, 0.5),
     }
     if material_name not in materials:
         raise ValueError(f"Unknown material: {material_name}")
@@ -52,6 +66,30 @@ def get_materials_dict(material_name=None):
         return materials["air"]
 
     return materials[material_name]
+
+def custom_nk_material(n, k, lambda0_nm=650):
+    """
+    ONLY FOR k > 0 and k < n !!!!!!
+    """
+    lambda0 = lambda0_nm / 1000
+    frequency = 1 / lambda0
+
+    epsilon = (n + 1j * k) ** 2
+
+    eps_real = epsilon.real
+    eps_imag = epsilon.imag
+
+    D_conductivity = (
+        2 * mp.pi
+        * frequency
+        * eps_imag
+        / eps_real
+    )
+
+    return mp.Medium(
+        epsilon=eps_real,
+        D_conductivity=D_conductivity
+    )
 
 def collect_fields_with_output(
     sim,
@@ -64,6 +102,7 @@ def collect_fields_with_output(
     calc_H_fields=False,
     calc_Dpwr=False,
     extra_run_functions=None,
+    config=None,
 ):
     """
     Collect selected field data for multiple volumes in ONE sim.run().
@@ -222,357 +261,22 @@ def collect_fields_with_output(
     # --------------------------------------------------
     # Single sim.run()
     # --------------------------------------------------
+    ########################
+    log_system_usage(
+        config.path_to_save,
+        "start_sim.run()",
+    )
+    #######################
     sim.run(*run_actions, until=until)
+    ########################
+    log_system_usage(
+        config.path_to_save,
+        "end_sim.run()",
+    )
+    #######################
     return sim
 
-def enhancement_divided_by_maxes_arr(
-    h5_target,
-    h5_reference,
-    path=None,
-    save_to=None,
-    dataset_target=None,
-    dataset_reference=None,
-    z_index=None,
-    xzeros=0,
-    yzeros=None,
-    eps=1e-12,
-    out_dataset_name="enhancement",
-):
-    """
-    Compute time-dependent enhancement normalized by the time-maximum
-    of a reference field.
-
-    MATHEMATICAL DEFINITION
-    -----------------------
-    For each spatial point (x, y) and time t:
-
-        enhancement[x, y, t] = A[x, y, t] / max_t(B[x, y, t])
-
-    where:
-        A[x,y,t] = sum_i (A_i[x,y,t]^2)
-        B[x,y,t] = sum_i (B_i[x,y,t]^2)
-
-    The summation index i runs over the provided field components
-    (e.g. Ex, Ey, Ez). Any subset of components is allowed, but
-    h5_target and h5_reference MUST have identical structure.
-
-    FIXED DATA ASSUMPTIONS
-    ---------------------
-    * All datasets are stored as:
-          data[x, y, time]
-    * No axis reordering or transposition is performed.
-    * Any Z slicing is applied BEFORE computations.
-
-    PARAMETERS
-    ----------
-    h5_target : str or list[str]
-        HDF5 filename(s) of the target field components.
-        Can be:
-            - single string (one field component)
-            - list/tuple of strings (multiple components)
-
-    h5_reference : str or list[str]
-        HDF5 filename(s) of the reference field components.
-        MUST mirror the structure of h5_target exactly
-        (same type and same list length).
-
-    dataset_target : str or None, optional
-        Dataset name inside the target HDF5 files.
-        If None, the first dataset in each file is used.
-
-    dataset_reference : str or None, optional
-        Dataset name inside the reference HDF5 files.
-        If None, the first dataset in each file is used.
-
-    z_index : int or None, optional
-        Index of the Z slice to extract if the dataset has shape:
-            data[x, y, z, time]
-        If such a Z axis exists and z_index is None, an error is raised.
-
-    xzeros : int, optional
-        Number of grid points to overwrite at left/right boundaries
-        of the reference field (PML cleanup).
-
-    yzeros : int or None, optional
-        Number of grid points to overwrite at bottom/top boundaries.
-        If None, defaults to xzeros.
-
-    eps : float, optional
-        Small regularization constant added to the denominator to
-        avoid division by zero.
-
-    path : str or None, optional
-        Directory in which all input HDF5 files are searched AND
-        where the output file is written.
-        If None, filenames are interpreted as given.
-
-    save_to : str or None, optional
-        Name of the output HDF5 file (written inside `path`).
-        If None, no file is saved.
-
-    out_dataset_name : str, optional
-        Dataset name under which the enhancement array is stored
-        in the output HDF5 file.
-
-    RETURNS
-    -------
-    enhancement : np.ndarray
-        Array of shape (x, y, time) containing the enhancement field.
-
-    B_max : np.ndarray
-        Array of shape (x, y) containing max_t(B[x,y,t]).
-    """
-    
-    # ---------------------------
-    # Helpers
-    # ---------------------------
-    def _open_all(h5_input, dataset_name):
-        if isinstance(h5_input, (list, tuple)):
-            files = []
-            dsets = []
-            for h5f in h5_input:
-                f = h5py.File(os.path.join(path, h5f) if path else h5f, "r")
-                name = dataset_name or list(f.keys())[0]
-                d = f[name]
-                files.append(f)
-                dsets.append(d)
-            return files, dsets
-        else:
-            f = h5py.File(os.path.join(path, h5_input) if path else h5_input, "r")
-            name = dataset_name or list(f.keys())[0]
-            return [f], [f[name]]
-
-    def _get_frame_sum_sq(dsets, t):
-        acc = None
-        for d in dsets:
-            if d.ndim == 4:
-                if z_index is None:
-                    raise ValueError("Z axis detected but z_index not provided")
-                frame = d[:, :, z_index, t]
-            else:
-                frame = d[:, :, t]
-
-            if acc is None:
-                acc = frame**2
-            else:
-                acc += frame**2
-        return acc
-
-    # ---------------------------
-    # Open files
-    # ---------------------------
-    fA, dA = _open_all(h5_target, dataset_target)
-    fB, dB = _open_all(h5_reference, dataset_reference)
-
-    # ---------------------------
-    # Shape
-    # ---------------------------
-    for da, db in zip(dA, dB):
-        if da.shape != db.shape:
-            raise RuntimeError(
-                "Enhancement ERROR: target and reference datasets have different shapes.\n"
-                f"Target: {da.shape}, Reference: {db.shape}"
-            )
-
-    sample = dA[0]
-    if sample.ndim == 4:
-        Nx, Ny, Nz, Nt = sample.shape
-    else:
-        Nx, Ny, Nt = sample.shape
-
-    if yzeros is None:
-        yzeros = xzeros
-
-    xzeros = max(0, min(xzeros, Nx // 2))
-    yzeros = max(0, min(yzeros, Ny // 2))
-
-    # ---------------------------
-    # PASS 1: compute B_max
-    # ---------------------------
-    B_max = np.zeros((Nx, Ny), dtype=float)
-
-    for t in range(Nt):
-        B_frame = _get_frame_sum_sq(dB, t)
-
-        # PML cleanup (on-the-fly)
-        if xzeros > 0 or yzeros > 0:
-            B_frame[:xzeros, :] = 1.0
-            B_frame[-xzeros:, :] = 1.0
-            B_frame[:, :yzeros] = 1.0
-            B_frame[:, -yzeros:] = 1.0
-
-        np.maximum(B_max, B_frame, out=B_max)
-
-    # ---------------------------
-    # PASS 2: compute enhancement
-    # ---------------------------
-    enhancement = np.empty((Nx, Ny, Nt), dtype=float)
-
-    denom = B_max + eps
-
-    for t in range(Nt):
-        A_frame = _get_frame_sum_sq(dA, t)
-        enhancement[:, :, t] = A_frame / denom
-
-    # ---------------------------
-    # Save
-    # ---------------------------
-    if save_to is not None:
-        save_path = os.path.join(path, save_to) if path else save_to
-        with h5py.File(save_path, "w") as f:
-            f.create_dataset(out_dataset_name, data=enhancement)
-            f.create_dataset("reference_max", data=B_max)
-
-    # ---------------------------
-    # Cleanup
-    # ---------------------------
-    for f in fA + fB:
-        f.close()
-    gc.collect()
-    
-    return enhancement, B_max
-
-def analyze_roi_from_h5_physical(
-    h5_filename,
-    roi,
-    load_h5data_path=None,
-    dataset_name=None,
-
-    # --- physical axis definition ---
-    x_phys_range=None,   # (xmin, xmax)
-    y_phys_range=None,   # (ymin, ymax)
-
-    # --- PML / border crop ---
-    xzeros=0,
-    yzeros=None,
-):
-    """
-    Analyze mean field value inside a physical ROI over time
-    using the FULL simulation domain (no zoom).
-
-    Parameters
-    ----------
-    h5_filename : str
-        Name of HDF5 file with data[x,y,time].
-
-    roi : dict
-        ROI definition:
-        {
-            "type": "rectangle",
-            "center": (x, y),
-            "width": w,
-            "height": h,
-        }
-
-    Returns
-    -------
-    frame_mean : ndarray (Nt, 2)
-        [[frame_index, mean_value], ...]
-
-    frame_max : ndarray (2,)
-        [frame_index_of_max, max_mean_value]
-    """
-    # ---------------------------
-    # Sanity
-    # ---------------------------
-    if x_phys_range is None or y_phys_range is None:
-        raise ValueError("Provide x_phys_range and y_phys_range")
-
-    if roi["type"] != "rectangle":
-        raise NotImplementedError("Only rectangular ROI supported")
-
-    h5_path = (
-        os.path.join(load_h5data_path, h5_filename)
-        if load_h5data_path is not None
-        else h5_filename
-    )
-
-    # ---------------------------
-    # OPEN FILE (lazy!)
-    # ---------------------------
-    f = h5py.File(h5_path, "r")
-
-    if dataset_name is None:
-        dataset_name = list(f.keys())[0]
-
-    dset = f[dataset_name]
-
-    if dset.ndim != 3:
-        raise ValueError(f"Expected data[x,y,time], got {dset.shape}")
-
-    Nx0, Ny0, Nt = dset.shape
-
-    if yzeros is None:
-        yzeros = xzeros
-
-    # ---------------------------
-    # CROPPING
-    # ---------------------------
-    xzeros = min(xzeros, Nx0 // 2)
-    yzeros = min(yzeros, Ny0 // 2)
-
-    xs = slice(xzeros, Nx0 - xzeros)
-    ys = slice(yzeros, Ny0 - yzeros)
-
-    Nx = Nx0 - 2 * xzeros
-    Ny = Ny0 - 2 * yzeros
-
-    # ---------------------------
-    # PHYSICAL AXES
-    # ---------------------------
-    x_min0, x_max0 = x_phys_range
-    y_min0, y_max0 = y_phys_range
-
-    x_phys = np.linspace(x_min0, x_max0, Nx)
-    y_phys = np.linspace(y_min0, y_max0, Ny)
-
-    # ---------------------------
-    # ROI mask
-    # ---------------------------
-    roi_mask = roi_mask_from_rectangle(
-        x_phys,
-        y_phys,
-        center=roi["center"],
-        width=roi["width"],
-        height=roi["height"],
-    )
-
-    if roi_mask.shape != (Nx, Ny):
-        raise ValueError(
-            f"ROI mask shape {roi_mask.shape} != {(Nx, Ny)}"
-        )
-
-    # ---------------------------
-    # PRECOMPUTE indices
-    # ---------------------------
-    roi_idx = np.where(roi_mask)
-
-    # ---------------------------
-    # LOOP over time (STREAMING)
-    # ---------------------------
-    mean_vals = np.empty(Nt, dtype=float)
-
-    for t in range(Nt):
-        frame = dset[xs, ys, t]
-        mean_vals[t] = frame[roi_idx].mean()
-
-    # ---------------------------
-    # RESULTS
-    # ---------------------------
-    frames = np.arange(Nt)
-    frame_mean = np.column_stack((frames, mean_vals))
-
-    t_max = int(np.argmax(mean_vals))
-    frame_max = np.array([t_max, mean_vals[t_max]])
-
-    # ---------------------------
-    # CLEANUP
-    # ---------------------------
-    f.close()
-    gc.collect()
-
-    return frame_mean, frame_max
-
+##############################################
 def compute_fields(
     sim_antenna,
     sim_empty,
@@ -585,1217 +289,514 @@ def compute_fields(
     fluxes=True,
     fluxes_X_size=None,
     fluxes_Y_size=None,
-    scattering=True,
-    dft_gap_spectrum=False,
+    scattering=False,
     scattering_antenna=None,
+    dft_gap_spectrum=False,
     harminv=False,
 ):
-    """
-    Run field simulations and compute enhancement maps.
+    pass
 
-    Parameters
-    ----------
-    mode : str
-        "WITH_ANTENNA", "EMPTY", "BOTH" or "ENH_ONLY"
 
-    calc_E : bool
-        Whether to calculate E-field enhancement.
+# def compute_fields(
+#     sim_antenna,
+#     sim_empty,
+#     volumes,
+#     config,
+#     mode="BOTH",
+#     calc_E=True,
+#     calc_H=False,
+#     calc_DPWR=False,
+#     fluxes=True,
+#     fluxes_X_size=None,
+#     fluxes_Y_size=None,
+#     scattering=False,
+#     scattering_antenna=None,
+#     dft_gap_spectrum=False,
+#     harminv=False,
+# ):
+#     """
+#     Run field simulations and compute enhancement maps.
 
-    calc_H : bool
-        Whether to calculate H-field enhancement.
+#     Parameters
+#     ----------
+#     mode : str
+#         "WITH_ANTENNA", "EMPTY", "BOTH", "ENH_ONLY" or "WITH_EMPTY_CACHE"
 
-    calc_DPWR : bool
-        Whether to calculate power density fields.
-    """
+#     calc_E : bool
+#         Whether to calculate E-field enhancement.
 
-    valid_modes = ["WITH_ANTENNA", "EMPTY", "BOTH", "ENH_ONLY"]
+#     calc_H : bool
+#         Whether to calculate H-field enhancement.
 
-    if mode not in valid_modes:
-        raise ValueError(f"mode must be one of {valid_modes}")
+#     calc_DPWR : bool
+#         Whether to calculate power density fields.
+#     """
 
-    # ============================================================
-    # Plane configuration
-    # ============================================================
+#     valid_modes = ["WITH_ANTENNA", "EMPTY", "BOTH", "ENH_ONLY", "WITH_EMPTY_CACHE"]
 
-    planes = {
-        "xyplanar": volumes.volume["XY"],
-        "xyplanarTOP": volumes.volume["XY_TOP"],
-        "xzplanar": volumes.volume["XZ"],
-        "yzplanar": volumes.volume["YZ"],
-    }
+#     if mode not in valid_modes:
+#         raise ValueError(f"mode must be one of {valid_modes}")
 
-    if volumes.extra:
-        planes.update({
-            "xyplanar_1": volumes.volume["XY_1"],
-            "xyplanar_2": volumes.volume["XY_2"],
-            "xyplanar_3": volumes.volume["XY_3"],
-            "xyplanar_4": volumes.volume["XY_4"],
-            "xyplanar_5": volumes.volume["XY_5"],
-            "xzplanar_1": volumes.volume["XZ_1"],
-            "xzplanar_2": volumes.volume["XZ_2"],
-            "xzplanar_3": volumes.volume["XZ_3"],
-            "xzplanar_4": volumes.volume["XZ_4"],
-            "xzplanar_5": volumes.volume["XZ_5"],
-            "yzplanar_1": volumes.volume["YZ_1"],
-            "yzplanar_2": volumes.volume["YZ_2"],
-            "yzplanar_3": volumes.volume["YZ_3"],
-            "yzplanar_4": volumes.volume["YZ_4"],
-            "yzplanar_5": volumes.volume["YZ_5"],
-        })
+#     # ============================================================
+#     # Plane configuration
+#     # ============================================================
+#     planes = {
+#         "xyplanar": volumes.volume["XY"],
+#         "xyplanarTOP": volumes.volume["XY_TOP"],
+#         "xzplanar": volumes.volume["XZ"],
+#         "yzplanar": volumes.volume["YZ"],
+#     }
 
-    fcen = config.frequency
-    df = config.frequency_width
-    nfreq = config.nfreq
-    # ============================================================
-    # FLUX MONITORS
-    # ============================================================
-    if fluxes:
-        if fluxes_X_size is None:
-            fluxes_X_size = config.src_size[0]
-        if fluxes_Y_size is None:
-            fluxes_Y_size = config.src_size[1]
+#     fcen = config.frequency
+#     df = config.frequency_width
+#     nfreq = config.nfreq
+#     # ============================================================
+#     # FLUX MONITORS
+#     # ============================================================
+#     if fluxes:
+#         if fluxes_X_size is None:
+#             fluxes_X_size = config.src_size[0]
+#         if fluxes_Y_size is None:
+#             fluxes_Y_size = config.src_size[1]
     
-        refl_fr = mp.FluxRegion(
-            center=mp.Vector3(0, 0, config.z_reflection),
-            size=mp.Vector3(
-                fluxes_X_size,
-                fluxes_Y_size,
-                0)
-        )
+#         refl_fr = mp.FluxRegion(
+#             center=mp.Vector3(0, 0, config.z_reflection),
+#             size=mp.Vector3(
+#                 fluxes_X_size,
+#                 fluxes_Y_size,
+#                 0)
+#         )
 
-        tran_fr = mp.FluxRegion(
-            center=mp.Vector3(0, 0, config.z_transmission),
-            size=mp.Vector3(
-                fluxes_X_size,
-                fluxes_Y_size,
-                0)
-        )
+#         tran_fr = mp.FluxRegion(
+#             center=mp.Vector3(0, 0, config.z_transmission),
+#             size=mp.Vector3(
+#                 fluxes_X_size,
+#                 fluxes_Y_size,
+#                 0)
+#         )
 
-        refl_empty = sim_empty.add_flux(fcen, df, nfreq, refl_fr)
-        tran_empty = sim_empty.add_flux(fcen, df, nfreq, tran_fr)
-        refl = sim_antenna.add_flux(fcen, df, nfreq, refl_fr)
-        tran = sim_antenna.add_flux(fcen, df, nfreq, tran_fr)
-    # ============================================================
-    # SCATTERING MONITORS
-    # ============================================================
-    if scattering:
-        if scattering_antenna is None:
-            raise ValueError("scattering_antenna must be provided for scattering spectrum")
-        # scattering box
-        Lx, Ly, Lz = make_scattering_box(
-            antenna=scattering_antenna,
-            config=config, padding_perc=10,
-            extra_padding_nm=(0, 0, 0))
+#         refl_empty = sim_empty.add_flux(fcen, df, nfreq, refl_fr)
+#         tran_empty = sim_empty.add_flux(fcen, df, nfreq, tran_fr)
+#         refl = sim_antenna.add_flux(fcen, df, nfreq, refl_fr)
+#         tran = sim_antenna.add_flux(fcen, df, nfreq, tran_fr)
+#     # ============================================================
+#     # SCATTERING MONITORS
+#     # ============================================================
+#     if scattering:
+#         if scattering_antenna is None:
+#             raise ValueError("scattering_antenna must be provided for scattering spectrum")
+#         # scattering box
+#         Lx, Ly, Lz = make_scattering_box(
+#             antenna=scattering_antenna,
+#             config=config, padding_perc=10,
+#             extra_padding_nm=(0, 0, 0))
 
-        cx, cy = scattering_antenna.center
-        cz = scattering_antenna.z_offset
+#         cx, cy = scattering_antenna.center
+#         cz = scattering_antenna.z_offset
 
-        scatt_regions = [
-            # --- X planes ---
-            mp.FluxRegion(
-                center=mp.Vector3(cx - Lx/2, cy, cz),
-                size=mp.Vector3(0, Ly, Lz)
-            ),
-            mp.FluxRegion(
-                center=mp.Vector3(cx + Lx/2, cy, cz),
-                size=mp.Vector3(0, Ly, Lz)
-            ),
+#         scatt_regions = [
+#             # --- X planes ---
+#             mp.FluxRegion(
+#                 center=mp.Vector3(cx - Lx/2, cy, cz),
+#                 size=mp.Vector3(0, Ly, Lz)
+#             ),
+#             mp.FluxRegion(
+#                 center=mp.Vector3(cx + Lx/2, cy, cz),
+#                 size=mp.Vector3(0, Ly, Lz)
+#             ),
 
-            # --- Y planes ---
-            mp.FluxRegion(
-                center=mp.Vector3(cx, cy - Ly/2, cz),
-                size=mp.Vector3(Lx, 0, Lz)
-            ),
-            mp.FluxRegion(
-                center=mp.Vector3(cx, cy + Ly/2, cz),
-                size=mp.Vector3(Lx, 0, Lz)
-            ),
+#             # --- Y planes ---
+#             mp.FluxRegion(
+#                 center=mp.Vector3(cx, cy - Ly/2, cz),
+#                 size=mp.Vector3(Lx, 0, Lz)
+#             ),
+#             mp.FluxRegion(
+#                 center=mp.Vector3(cx, cy + Ly/2, cz),
+#                 size=mp.Vector3(Lx, 0, Lz)
+#             ),
 
-            # --- Z planes ---
-            mp.FluxRegion(
-                center=mp.Vector3(cx, cy, cz - Lz/2),
-                size=mp.Vector3(Lx, Ly, 0)
-            ),
-            mp.FluxRegion(
-                center=mp.Vector3(cx, cy, cz + Lz/2),
-                size=mp.Vector3(Lx, Ly, 0)
-            ),
-        ]
+#             # --- Z planes ---
+#             mp.FluxRegion(
+#                 center=mp.Vector3(cx, cy, cz - Lz/2),
+#                 size=mp.Vector3(Lx, Ly, 0)
+#             ),
+#             mp.FluxRegion(
+#                 center=mp.Vector3(cx, cy, cz + Lz/2),
+#                 size=mp.Vector3(Lx, Ly, 0)
+#             ),
+#         ]
 
-        scatt_empty = [sim_empty.add_flux(fcen, df, nfreq, r) for r in scatt_regions]
-        scatt = [sim_antenna.add_flux(fcen, df, nfreq, r) for r in scatt_regions]
-    # ============================================================
-    # GAP DFT MONITORS
-    # ============================================================
-    if dft_gap_spectrum:
-        if dft_gap_spectrum and mode != "BOTH":
-            raise ValueError("DFT gap spectrum requires mode='BOTH'")
-        if scattering_antenna is None:
-            raise ValueError("scattering_antenna must be provided for DFT gap spectrum")
+#         scatt_empty = [sim_empty.add_flux(fcen, df, nfreq, r) for r in scatt_regions]
+#         scatt = [sim_antenna.add_flux(fcen, df, nfreq, r) for r in scatt_regions]
+#     # ============================================================
+#     # GAP DFT MONITORS
+#     # ============================================================
+#     if dft_gap_spectrum:
+#         if dft_gap_spectrum and mode != "BOTH":
+#             raise ValueError("DFT gap spectrum requires mode='BOTH'")
+#         if scattering_antenna is None:
+#             raise ValueError("scattering_antenna must be provided for DFT gap spectrum")
             
-        cx, cy = scattering_antenna.center
-        cz = scattering_antenna.z_offset
-        t = scattering_antenna.thickness
+#         cx, cy = scattering_antenna.center
+#         cz = scattering_antenna.z_offset
+#         t = scattering_antenna.thickness
 
-        dz = 1 / config.resolution
+#         dz = 1 / config.resolution
 
-        z_min = cz - t / 2
-        z_max = cz + t / 2
+#         z_min = cz - t / 2
+#         z_max = cz + t / 2
 
-        Nz = int(np.round(t / dz)) + 1
-        z_points = z_min + np.arange(Nz) * dz
+#         Nz = int(np.round(t / dz)) + 1
+#         z_points = z_min + np.arange(Nz) * dz
 
-        gap_dft_empty = []
-        gap_dft_antenna = []
+#         gap_dft_empty = []
+#         gap_dft_antenna = []
 
-        for z in z_points:
-            pt = mp.Vector3(cx, cy, z)
-            # EMPTY
-            gap_dft_empty.append(
-                sim_empty.add_dft_fields(
-                    [mp.Ex, mp.Ey, mp.Ez],
-                    fcen,
-                    df,
-                    nfreq,
-                    where=mp.Volume(center=pt, size=mp.Vector3(0, 0, 0))
-                )
-            )
-            # ANTENNA
-            gap_dft_antenna.append(
-                sim_antenna.add_dft_fields(
-                    [mp.Ex, mp.Ey, mp.Ez],
-                    fcen,
-                    df,
-                    nfreq,
-                    where=mp.Volume(center=pt, size=mp.Vector3(0, 0, 0))
-                )
-            )
+#         for z in z_points:
+#             pt = mp.Vector3(cx, cy, z)
+#             # EMPTY
+#             gap_dft_empty.append(
+#                 sim_empty.add_dft_fields(
+#                     [mp.Ex, mp.Ey, mp.Ez],
+#                     fcen,
+#                     df,
+#                     nfreq,
+#                     where=mp.Volume(center=pt, size=mp.Vector3(0, 0, 0))
+#                 )
+#             )
+#             # ANTENNA
+#             gap_dft_antenna.append(
+#                 sim_antenna.add_dft_fields(
+#                     [mp.Ex, mp.Ey, mp.Ez],
+#                     fcen,
+#                     df,
+#                     nfreq,
+#                     where=mp.Volume(center=pt, size=mp.Vector3(0, 0, 0))
+#                 )
+#             )
 
-    # ============================================================
-    # HARMONIC INVERSION IN GAP
-    # ============================================================
-    if harminv:
-        if scattering_antenna is None:
-            raise ValueError("scattering_antenna must be provided for Harminv")
+#     # ============================================================
+#     # HARMONIC INVERSION IN GAP
+#     # ============================================================
+#     if harminv:
+#         if scattering_antenna is None:
+#             raise ValueError("scattering_antenna must be provided for Harminv")
 
-        harminv_t0 = 8 # for debug !! after -> to config
+#         harminv_t0 = 8 # for debug !! after -> to config
     
-        cx, cy = scattering_antenna.center
-        cz = scattering_antenna.z_offset
-        t = scattering_antenna.thickness
+#         cx, cy = scattering_antenna.center
+#         cz = scattering_antenna.z_offset
+#         t = scattering_antenna.thickness
     
-        dz = 1 / config.resolution
+#         dz = 1 / config.resolution
     
-        # --- in gap ---
-        gap_points = [
-            mp.Vector3(cx, cy, cz - t/2 + 2*dz),  # bottom
-            mp.Vector3(cx, cy, cz),             # center
-            mp.Vector3(cx, cy, cz + t/2 - 2*dz),  # top
-        ]
+#         # --- in gap ---
+#         gap_points = [
+#             mp.Vector3(cx, cy, cz - t/2 + 2*dz),  # bottom
+#             mp.Vector3(cx, cy, cz),             # center
+#             mp.Vector3(cx, cy, cz + t/2 - 2*dz),  # top
+#         ]
     
-        # --- corner of antena ---
-        # To have the same distance from the corner to the point as from the main corner to the gap center,
-        # we need to take the angle into account
-        corner_deg = np.arctan(scattering_antenna.width / 2 / scattering_antenna.length)
-        corner_cx = cx + scattering_antenna.gap/2 + scattering_antenna.length + (scattering_antenna.gap/2.0)*np.cos(corner_deg) 
-        corner_cy = cy + scattering_antenna.width/2 + (scattering_antenna.gap/2.0)*np.sin(corner_deg)
-        tip_points = [
-            mp.Vector3(corner_cx,corner_cy, cz),
-            mp.Vector3(corner_cx,corner_cy, cz + 2*dz),
-            mp.Vector3(corner_cx,corner_cy, cz - 2*dz),
-        ]
+#         # --- corner of antena ---
+#         # To have the same distance from the corner to the point as from the main corner to the gap center,
+#         # we need to take the angle into account
+#         corner_deg = np.arctan(scattering_antenna.width / 2 / scattering_antenna.length)
+#         corner_cx = cx + scattering_antenna.gap/2 + scattering_antenna.length + (scattering_antenna.gap/2.0)*np.cos(corner_deg) 
+#         corner_cy = cy + scattering_antenna.width/2 + (scattering_antenna.gap/2.0)*np.sin(corner_deg)
+#         tip_points = [
+#             mp.Vector3(corner_cx,corner_cy, cz),
+#             mp.Vector3(corner_cx,corner_cy, cz + 2*dz),
+#             mp.Vector3(corner_cx,corner_cy, cz - 2*dz),
+#         ]
     
-        # --- arm ---
-        arm_cx = cx + scattering_antenna.length + scattering_antenna.gap
-        arm_points = [
-            mp.Vector3(arm_cx, cy, cz),
-            mp.Vector3(arm_cx, cy, cz + 2*dz),
-            mp.Vector3(arm_cx, cy, cz - 2*dz),
-        ]
+#         # --- arm ---
+#         arm_cx = cx + scattering_antenna.length + scattering_antenna.gap
+#         arm_points = [
+#             mp.Vector3(arm_cx, cy, cz),
+#             mp.Vector3(arm_cx, cy, cz + 2*dz),
+#             mp.Vector3(arm_cx, cy, cz - 2*dz),
+#         ]
     
-        # --- far above ---
-        far_point = mp.Vector3(cx, cy, cz + 2*t)
+#         # --- far above ---
+#         far_point = mp.Vector3(cx, cy, cz + 2*t)
     
-        harminv_points = (
-            gap_points +
-            tip_points +
-            arm_points +
-            [far_point]
-        )
+#         harminv_points = (
+#             gap_points +
+#             tip_points +
+#             arm_points +
+#             [far_point]
+#         )
     
-        harminv_objects = []
+#         harminv_objects = []
     
-        for pt in harminv_points:
-            hi_fcen = fcen
-            hi_df = df
-            h = mp.Harminv(mp.Ex, pt, hi_fcen, hi_df, mxbands=100) # !! mp.Ex for debug -> after should be config.component
-            harminv_objects.append((pt, h))
-    # ============================================================
-    # EMPTY STRUCTURE
-    # ============================================================
+#         for pt in harminv_points:
+#             hi_fcen = fcen
+#             hi_df = df
+#             h = mp.Harminv(mp.Ex, pt, hi_fcen, hi_df, mxbands=100) # !! mp.Ex for debug -> after should be config.component
+#             harminv_objects.append((pt, h))
+#     # ============================================================
+#     # EMPTY STRUCTURE
+#     # ============================================================
+#     if mode in ["EMPTY", "BOTH"]:
+#         if mp.am_master():
+#             print("Running simulation WITHOUT antenna")
+#             append_time_to_file(config, prefix="Running simulation WITHOUT antenna: ")
 
-    if mode in ["EMPTY", "BOTH"]:
-        if mp.am_master():
-            print("Running simulation WITHOUT antenna")
-            append_time_to_file(config, prefix="Running simulation WITHOUT antenna: ")
+#         empty_planes = {f"{k}-empty": v for k, v in planes.items()}
 
-        empty_planes = {f"{k}-empty": v for k, v in planes.items()}
-
-        sim_empty = collect_fields_with_output(
-            sim_empty,
-            volumes=empty_planes,
-            delta_t=config.sim_time_step,
-            until=config.sim_time,
-            start_time=0,
-            path=config.path_to_save,
-            calc_E_fields=calc_E,
-            calc_H_fields=calc_H,
-            calc_Dpwr=calc_DPWR,
-        )
-        if fluxes and mode == "BOTH":
-            incident_flux = mp.get_fluxes(tran_empty)
-            refl_data = sim_empty.get_flux_data(refl_empty)
-            sim_antenna.load_minus_flux_data(refl, refl_data)
-        if scattering and mode == "BOTH":
-            scatt_data = [sim_empty.get_flux_data(f) for f in scatt_empty]
-            scatt_flux_faces_empty = [np.asarray(mp.get_fluxes(f)) for f in scatt_empty]
-            for f, d in zip(scatt, scatt_data):
-                sim_antenna.load_minus_flux_data(f, d)
-            incident_flux_top = np.asarray(mp.get_fluxes(scatt_empty[5]))
-            intensity = incident_flux_top / (Lx * Ly)
-        if dft_gap_spectrum and mode == "BOTH":
-            gap_data_empty = {
-                "Ex": [],
-                "Ey": [],
-                "Ez": [],
-            }
+#         sim_empty = collect_fields_with_output(
+#             sim_empty,
+#             volumes=empty_planes,
+#             delta_t=config.sim_time_step,
+#             until=config.sim_time,
+#             start_time=0,
+#             path=config.path_to_save,
+#             calc_E_fields=calc_E,
+#             calc_H_fields=calc_H,
+#             calc_Dpwr=calc_DPWR,
+#         )
+#         if fluxes and mode == "BOTH":
+#             incident_flux = mp.get_fluxes(tran_empty)
+#             refl_data = sim_empty.get_flux_data(refl_empty)
+#             sim_antenna.load_minus_flux_data(refl, refl_data)
+#         if scattering and mode == "BOTH":
+#             scatt_data = [sim_empty.get_flux_data(f) for f in scatt_empty]
+#             scatt_flux_faces_empty = [np.asarray(mp.get_fluxes(f)) for f in scatt_empty]
+#             for f, d in zip(scatt, scatt_data):
+#                 sim_antenna.load_minus_flux_data(f, d)
+#             incident_flux_top = np.asarray(mp.get_fluxes(scatt_empty[5]))
+#             intensity = incident_flux_top / (Lx * Ly)
+#         if dft_gap_spectrum and mode == "BOTH":
+#             gap_data_empty = {
+#                 "Ex": [],
+#                 "Ey": [],
+#                 "Ez": [],
+#             }
         
-            for dft_e in gap_dft_empty:
+#             for dft_e in gap_dft_empty:
         
-                Ex_e = np.array([
-                    sim_empty.get_dft_array(dft_e, mp.Ex, i)
-                    for i in range(nfreq)
-                ])
-                Ey_e = np.array([
-                    sim_empty.get_dft_array(dft_e, mp.Ey, i)
-                    for i in range(nfreq)
-                ])
-                Ez_e = np.array([
-                    sim_empty.get_dft_array(dft_e, mp.Ez, i)
-                    for i in range(nfreq)
-                ])
+#                 Ex_e = np.array([
+#                     sim_empty.get_dft_array(dft_e, mp.Ex, i)
+#                     for i in range(nfreq)
+#                 ])
+#                 Ey_e = np.array([
+#                     sim_empty.get_dft_array(dft_e, mp.Ey, i)
+#                     for i in range(nfreq)
+#                 ])
+#                 Ez_e = np.array([
+#                     sim_empty.get_dft_array(dft_e, mp.Ez, i)
+#                     for i in range(nfreq)
+#                 ])
         
-                gap_data_empty["Ex"].append(np.abs(Ex_e)**2)
-                gap_data_empty["Ey"].append(np.abs(Ey_e)**2)
-                gap_data_empty["Ez"].append(np.abs(Ez_e)**2)
+#                 gap_data_empty["Ex"].append(np.abs(Ex_e)**2)
+#                 gap_data_empty["Ey"].append(np.abs(Ey_e)**2)
+#                 gap_data_empty["Ez"].append(np.abs(Ez_e)**2)
         
-            # numpy
-            for comp in gap_data_empty:
-                gap_data_empty[comp] = np.array(gap_data_empty[comp])
+#             # numpy
+#             for comp in gap_data_empty:
+#                 gap_data_empty[comp] = np.array(gap_data_empty[comp])
 
-        if mp.am_master():
-            print("Done.")
-        sim_empty.reset_meep()
+#         if mp.am_master():
+#             print("Done.")
+#         sim_empty.reset_meep()
 
-    # ============================================================
-    # WITH ANTENNA
-    # ============================================================
+#     # ============================================================
+#     # WITH ANTENNA
+#     # ============================================================
+#     if mode in ["WITH_ANTENNA", "BOTH"]:
+#         if mp.am_master():
+#             print("Running simulation WITH antenna")
+#             append_time_to_file(config, prefix="Running simulation WITH antenna: ")
 
-
-    if mode in ["WITH_ANTENNA", "BOTH"]:
-        if mp.am_master():
-            print("Running simulation WITH antenna")
-            append_time_to_file(config, prefix="Running simulation WITH antenna: ")
-
-        if harminv:
-            extra_run_functions = [
-                mp.after_time(harminv_t0, h) for _, h in harminv_objects
-            ]
-        else:
-            extra_run_functions = None
+#         if harminv:
+#             extra_run_functions = [
+#                 mp.after_time(harminv_t0, h) for _, h in harminv_objects
+#             ]
+#         else:
+#             extra_run_functions = None
         
-        sim_antenna = collect_fields_with_output(
-            sim_antenna,
-            volumes=planes,
-            delta_t=config.sim_time_step,
-            until=config.sim_time,
-            start_time=0,
-            path=config.path_to_save,
-            calc_E_fields=calc_E,
-            calc_H_fields=calc_H,
-            calc_Dpwr=calc_DPWR,
-            extra_run_functions=extra_run_functions,
-        )
-        if fluxes and mode == "BOTH":
-            refl_flux = mp.get_fluxes(refl)
-            tran_flux = mp.get_fluxes(tran)
-            flux_freqs = mp.get_flux_freqs(tran)
-        if scattering and mode == "BOTH":
-            scatt_flux_faces = [np.asarray(mp.get_fluxes(f)) for f in scatt]
+#         sim_antenna = collect_fields_with_output(
+#             sim_antenna,
+#             volumes=planes,
+#             delta_t=config.sim_time_step,
+#             until=config.sim_time,
+#             start_time=0,
+#             path=config.path_to_save,
+#             calc_E_fields=calc_E,
+#             calc_H_fields=calc_H,
+#             calc_Dpwr=calc_DPWR,
+#             extra_run_functions=extra_run_functions,
+#         )
+#         if fluxes and mode == "BOTH":
+#             refl_flux = mp.get_fluxes(refl)
+#             tran_flux = mp.get_fluxes(tran)
+#             flux_freqs = mp.get_flux_freqs(tran)
+#         if scattering and mode == "BOTH":
+#             scatt_flux_faces = [np.asarray(mp.get_fluxes(f)) for f in scatt]
 
-            x1, x2, y1, y2, z1, z2 = scatt_flux_faces
+#             x1, x2, y1, y2, z1, z2 = scatt_flux_faces
 
-            scatt_flux_total = (
-                x1 - x2 +
-                y1 - y2 +
-                z1 - z2
-            )
-            scatt_cross_section = scatt_flux_total / intensity # <- from empty
-            flux_freqs_scatt = mp.get_flux_freqs(scatt_empty[5])  # z2
-        if dft_gap_spectrum and mode == "BOTH":
-            gap_data = {
-                "Ex": {"empty": gap_data_empty["Ex"], "antenna": []},
-                "Ey": {"empty": gap_data_empty["Ey"], "antenna": []},
-                "Ez": {"empty": gap_data_empty["Ez"], "antenna": []},
-            }
+#             scatt_flux_total = (
+#                 x1 - x2 +
+#                 y1 - y2 +
+#                 z1 - z2
+#             )
+#             scatt_cross_section = scatt_flux_total / intensity # <- from empty
+#             flux_freqs_scatt = mp.get_flux_freqs(scatt_empty[5])  # z2
+#         if dft_gap_spectrum and mode == "BOTH":
+#             gap_data = {
+#                 "Ex": {"empty": gap_data_empty["Ex"], "antenna": []},
+#                 "Ey": {"empty": gap_data_empty["Ey"], "antenna": []},
+#                 "Ez": {"empty": gap_data_empty["Ez"], "antenna": []},
+#             }
 
-            for dft_a in gap_dft_antenna:
+#             for dft_a in gap_dft_antenna:
 
-                Ex_a = np.array([
-                    sim_antenna.get_dft_array(dft_a, mp.Ex, i)
-                    for i in range(nfreq)
-                ])
-                Ey_a = np.array([
-                    sim_antenna.get_dft_array(dft_a, mp.Ey, i)
-                    for i in range(nfreq)
-                ])
-                Ez_a = np.array([
-                    sim_antenna.get_dft_array(dft_a, mp.Ez, i)
-                    for i in range(nfreq)
-                ])
+#                 Ex_a = np.array([
+#                     sim_antenna.get_dft_array(dft_a, mp.Ex, i)
+#                     for i in range(nfreq)
+#                 ])
+#                 Ey_a = np.array([
+#                     sim_antenna.get_dft_array(dft_a, mp.Ey, i)
+#                     for i in range(nfreq)
+#                 ])
+#                 Ez_a = np.array([
+#                     sim_antenna.get_dft_array(dft_a, mp.Ez, i)
+#                     for i in range(nfreq)
+#                 ])
 
-                gap_data["Ex"]["antenna"].append(np.abs(Ex_a)**2)
-                gap_data["Ey"]["antenna"].append(np.abs(Ey_a)**2)
-                gap_data["Ez"]["antenna"].append(np.abs(Ez_a)**2)
+#                 gap_data["Ex"]["antenna"].append(np.abs(Ex_a)**2)
+#                 gap_data["Ey"]["antenna"].append(np.abs(Ey_a)**2)
+#                 gap_data["Ez"]["antenna"].append(np.abs(Ez_a)**2)
 
-            # numpy
-            for comp in gap_data:
-                gap_data[comp]["antenna"] = np.array(gap_data[comp]["antenna"])
+#             # numpy
+#             for comp in gap_data:
+#                 gap_data[comp]["antenna"] = np.array(gap_data[comp]["antenna"])
 
-            gap_data["E2"] = {}
+#             gap_data["E2"] = {}
 
-            gap_data["E2"]["antenna"] = (
-                gap_data["Ex"]["antenna"] +
-                gap_data["Ey"]["antenna"] +
-                gap_data["Ez"]["antenna"]
-            )
+#             gap_data["E2"]["antenna"] = (
+#                 gap_data["Ex"]["antenna"] +
+#                 gap_data["Ey"]["antenna"] +
+#                 gap_data["Ez"]["antenna"]
+#             )
 
-            gap_data["E2"]["empty"] = (
-                gap_data["Ex"]["empty"] +
-                gap_data["Ey"]["empty"] +
-                gap_data["Ez"]["empty"]
-            )
+#             gap_data["E2"]["empty"] = (
+#                 gap_data["Ex"]["empty"] +
+#                 gap_data["Ey"]["empty"] +
+#                 gap_data["Ez"]["empty"]
+#             )
 
-            eps = 1e-20
+#             eps = 1e-20
 
-            for comp in gap_data:
-                gap_data[comp]["enh"] = (
-                    gap_data[comp]["antenna"] /
-                    (gap_data[comp]["empty"] + eps)
-                )
-        if mp.am_master():
-            print("Done.")
-        sim_antenna.reset_meep()
+#             for comp in gap_data:
+#                 gap_data[comp]["enh"] = (
+#                     gap_data[comp]["antenna"] /
+#                     (gap_data[comp]["empty"] + eps)
+#                 )
+#         if mp.am_master():
+#             print("Done.")
+#         sim_antenna.reset_meep()
 
-    # ============================================================
-    # TRAN AND REFL CALCULATION
-    # ============================================================
-    if fluxes and mode == "BOTH":
-        if mp.am_master():
-            print("Calculating fluxes")
-        compute_T_R_A(
-            incident_flux,
-            tran_flux, refl_flux,
-            flux_freqs,
-            config.path_to_save)
-        if mp.am_master():
-            print("Done.")
+#     # ============================================================
+#     # TRAN AND REFL CALCULATION
+#     # ============================================================
+#     if fluxes and mode == "BOTH":
+#         if mp.am_master():
+#             print("Calculating fluxes")
+#         compute_T_R_A(
+#             incident_flux,
+#             tran_flux, refl_flux,
+#             flux_freqs,
+#             config.path_to_save)
+#         if mp.am_master():
+#             print("Done.")
 
-    # ============================================================
-    # SCATT CALCULATION
-    # ============================================================        
-    if scattering and mode == "BOTH":
-        if mp.am_master():
-            print("Calculating scattering")
-        compute_scattering(
-            scatt_cross_section,
-            intensity,
-            flux_freqs,
-            scatt_flux_faces,
-            scatt_flux_faces_empty,
-            save_path=config.path_to_save,
-        )
-        if mp.am_master():
-            print("Done.")
+#     # ============================================================
+#     # SCATT CALCULATION
+#     # ============================================================        
+#     if scattering and mode == "BOTH":
+#         if mp.am_master():
+#             print("Calculating scattering")
+#         compute_scattering(
+#             scatt_cross_section,
+#             intensity,
+#             flux_freqs,
+#             scatt_flux_faces,
+#             scatt_flux_faces_empty,
+#             save_path=config.path_to_save,
+#         )
+#         if mp.am_master():
+#             print("Done.")
 
-    # ============================================================
-    # GAP DFT DATA COLLECTION
-    # ============================================================        
-    if dft_gap_spectrum and mode == "BOTH":
-        if mp.am_master():
-            print("Calculating gap DFT spectrum")
-        freqs = np.linspace(fcen - df/2, fcen + df/2, nfreq)
-        compute_gap_spectrum(
-            gap_data,
-            z_points,
-            freqs,
-            save_path=config.path_to_save,
-        )
-        if mp.am_master():
-            print("Done.")
+#     # ============================================================
+#     # GAP DFT DATA COLLECTION
+#     # ============================================================        
+#     if dft_gap_spectrum and mode == "BOTH":
+#         if mp.am_master():
+#             print("Calculating gap DFT spectrum")
+#         freqs = np.linspace(fcen - df/2, fcen + df/2, nfreq)
+#         compute_gap_spectrum(
+#             gap_data,
+#             z_points,
+#             freqs,
+#             save_path=config.path_to_save,
+#         )
+#         if mp.am_master():
+#             print("Done.")
 
-    # ============================================================
-    # HARMINV CALCULATION
-    # ============================================================
-    if harminv and mode in ["WITH_ANTENNA", "BOTH"]:
-        if mp.am_master():
-            print("Calculating Harminv modes")
-        compute_harminv(
-            harminv_objects,
-            save_path=config.path_to_save,
-        )
-        if mp.am_master():
-            print("Done.")
+#     # ============================================================
+#     # HARMINV CALCULATION
+#     # ============================================================
+#     if harminv and mode in ["WITH_ANTENNA", "BOTH"]:
+#         if mp.am_master():
+#             print("Calculating Harminv modes")
+#         compute_harminv(
+#             harminv_objects,
+#             save_path=config.path_to_save,
+#         )
+#         if mp.am_master():
+#             print("Done.")
 
-    # ============================================================
-    # ENHANCEMENT CALCULATION
-    # ============================================================
-
-    if (mode == "BOTH" or mode == "ENH_ONLY") and mp.am_master():
-        if mp.am_master():
-            print("Computing enhancement maps")
-            append_time_to_file(config, prefix="Computing enhancement maps: ")
+#     # ============================================================
+#     # ENHANCEMENT CALCULATION
+#     # ============================================================
+#     if (mode == "BOTH" or mode == "ENH_ONLY") and mp.am_master():
+#         if mp.am_master():
+#             print("Computing enhancement maps")
+#             append_time_to_file(config, prefix="Computing enhancement maps: ")
         
-        enhancement_planes = [
-            "xyplanar",
-            "xyplanarTOP",
-            "xzplanar",
-            "yzplanar",
-        ]
-
-        if volumes.extra:
-            enhancement_planes.extend([
-                "xyplanar_1",
-                "xyplanar_2",
-                "xyplanar_3",
-                "xyplanar_4",
-                "xyplanar_5",
-                "xzplanar_1",
-                "xzplanar_2",
-                "xzplanar_3",
-                "xzplanar_4",
-                "xzplanar_5",
-                "yzplanar_1",
-                "yzplanar_2",
-                "yzplanar_3",
-                "yzplanar_4",
-                "yzplanar_5",
-            ])
-
-        # ---------- E FIELD ENHANCEMENT ----------
-        if calc_E:
-            for base_name in enhancement_planes:
-
-                enhancement_divided_by_maxes_arr(
-                    [f"{base_name}_ex.h5", f"{base_name}_ey.h5", f"{base_name}_ez.h5"],
-                    [f"{base_name}-empty_ex.h5", f"{base_name}-empty_ey.h5", f"{base_name}-empty_ez.h5"],
-                    save_to=f"enhancement_{base_name}_e2.h5",
-                    path=config.path_to_save,
-                    out_dataset_name="enhancement",
-                )
-
-        # ---------- H FIELD ENHANCEMENT ----------
-        if calc_H:
-            for base_name in enhancement_planes:
-
-                enhancement_divided_by_maxes_arr(
-                    [f"{base_name}_hx.h5", f"{base_name}_hy.h5", f"{base_name}_hz.h5"],
-                    [f"{base_name}-empty_hx.h5", f"{base_name}-empty_hy.h5", f"{base_name}-empty_hz.h5"],
-                    save_to=f"enhancement_{base_name}_h2.h5",
-                    path=config.path_to_save,
-                    out_dataset_name="enhancement",
-                )
-    return 0
-
-def get_phys_ranges(bounds, plane):
-    if plane == "XY":
-        return [bounds["xmin"], bounds["xmax"]], [bounds["ymin"], bounds["ymax"]]
-
-    elif plane == "XZ":
-        return [bounds["xmin"], bounds["xmax"]], [bounds["zmin"], bounds["zmax"]]
-
-    elif plane == "YZ":
-        return [bounds["ymin"], bounds["ymax"]], [bounds["zmin"], bounds["zmax"]]
-
-    else:
-        raise ValueError(f"Unknown plane: {plane}")
-
-def animate_enhancement_fields(config, volumes, draw_params, field='E', animate=True):
-    """
-    - Animate field enhancement for XY / XZ / YZ planes
-    - Plot max-frame field maps with structure + ROI
-    - Collect mean |E|^2 enchancement in gap vs time for each plane
-    - Plot all mean curves on a single axes using multi_line_plotter_same_axes
-    """
-    if mp.am_master():
-        valid_field = ["E", "H"]
-        
-        if field not in valid_field:
-            raise ValueError(f"field must be one of {valid_field}")
-        
-        field=field.lower()
-
-        # ============================================================
-        # Bounds of planes configuration
-        # ============================================================
-        b_xy = volumes.bounds["XY"]
-        b_xy_top = volumes.bounds["XY_TOP"]
-        b_xz = volumes.bounds["XZ"]
-        b_yz = volumes.bounds["YZ"]
-        
-        xy_x, xy_y = get_phys_ranges(b_xy, "XY")
-        xy_top_x, xy_top_y = get_phys_ranges(b_xy_top, "XY")
-        xz_x, xz_y = get_phys_ranges(b_xz, "XZ")
-        yz_x, yz_y = get_phys_ranges(b_yz, "YZ")
-        
-        xy_x = [v * 1e3 for v in xy_x]
-        xy_y = [v * 1e3 for v in xy_y]
-        
-        xy_top_x = [v * 1e3 for v in xy_top_x]
-        xy_top_y = [v * 1e3 for v in xy_top_y]
-        
-        xz_x = [v * 1e3 for v in xz_x]
-        xz_y = [v * 1e3 for v in xz_y]
-        
-        yz_x = [v * 1e3 for v in yz_x]
-        yz_y = [v * 1e3 for v in yz_y]
-        # ============================================================
-        # Plane configuration
-        # ============================================================
-        planes = {
-            "XY": {
-                "filename": f"enhancement_xyplanar_{field}2.h5",
-                "save_anim": f"enh_xy_{field}2.mp4",
-                "x_phys_range": xy_x,
-                "y_phys_range": xy_y,
-                "x_zoom": draw_params["XY"]["x_zoom"],
-                "y_zoom": draw_params["XY"]["y_zoom"],
-                "xlabel": "X [nm]",
-                "ylabel": "Y [nm]",
-                "roi": {
-                    "type": "rectangle",
-                    "center": draw_params["XY"]["roi"]["center"],
-                    "width": draw_params["XY"]["roi"]["width"],
-                    "height": draw_params["XY"]["roi"]["height"],
-                },
-            },
-
-            "XYTop": {
-                "filename": f"enhancement_xyplanarTOP_{field}2.h5",
-                "save_anim": f"enh_xy_TOP_{field}2.mp4",
-                "x_phys_range": xy_top_x,
-                "y_phys_range": xy_top_y,
-                "x_zoom": draw_params["XY"]["x_zoom"],
-                "y_zoom": draw_params["XY"]["y_zoom"],
-                "xlabel": "X [nm]",
-                "ylabel": "Y [nm]",
-                "roi": {
-                    "type": "rectangle",
-                    "center": draw_params["XY"]["roi"]["center"],
-                    "width": draw_params["XY"]["roi"]["width"],
-                    "height": draw_params["XY"]["roi"]["height"],
-                },
-            },
-
-            "XZ": {
-                "filename": f"enhancement_xzplanar_{field}2.h5",
-                "save_anim": f"enh_xz_{field}2.mp4",
-                "x_phys_range": xz_x,
-                "y_phys_range": xz_y,
-                "x_zoom": draw_params["XZ"]["x_zoom"],
-                "y_zoom": draw_params["XZ"]["y_zoom"],
-                "xlabel": "X [nm]",
-                "ylabel": "Z [nm]",
-                "roi": {
-                    "type": "rectangle",
-                    "center": draw_params["XZ"]["roi"]["center"],
-                    "width": draw_params["XZ"]["roi"]["width"],
-                    "height": draw_params["XZ"]["roi"]["height"],
-                },
-            },
-
-            "YZ": {
-                "filename": f"enhancement_yzplanar_{field}2.h5",
-                "save_anim": f"enh_yz_{field}2.mp4",
-                "x_phys_range": yz_x,
-                "y_phys_range": yz_y,
-                "x_zoom": draw_params["YZ"]["x_zoom"],
-                "y_zoom": draw_params["YZ"]["y_zoom"],
-                "xlabel": "Y [nm]",
-                "ylabel": "Z [nm]",
-                "roi": {
-                    "type": "rectangle",
-                    "center": draw_params["YZ"]["roi"]["center"],
-                    "width": draw_params["YZ"]["roi"]["width"],
-                    "height": draw_params["YZ"]["roi"]["height"],
-                },
-            },
-        }
-
-        # ============================================================
-        # Containers for line plots
-        # ============================================================
-
-        line_xdata = []
-        line_ydata = []
-        line_labels = []
-
-        # ============================================================
-        # Main loop over planes
-        # ============================================================
-
-        for plane, cfg in planes.items():
-            print(f"Processing {plane} plane")
-
-            if animate:
-                # ---------- Animation ----------
-                animate_field_from_h5_physical(
-                    h5_filename=cfg["filename"],
-                    load_h5data_path=config.path_to_save,
-                    save_name=cfg["save_anim"],
-                    save_path=config.animations_folder_path,
-                    interval=50,
-                    cmap="inferno",
-                    transpose_xy=True,
-                    IMG_CLOSE=config.IMG_CLOSE,
-                    x_phys_range=cfg["x_phys_range"],
-                    y_phys_range=cfg["y_phys_range"],
-                    x_zoom=cfg["x_zoom"],
-                    y_zoom=cfg["y_zoom"],
-                    mask_left=0,
-                    mask_right=0,
-                    mask_bottom=0,
-                    mask_top=0,
-                    title=f"Field enhancement |E|²/|E0|² ({plane})",
-                    xlabel=cfg["xlabel"],
-                    ylabel=cfg["ylabel"],
-                )
-
-            # ---------- ROI analysis ----------
-            frame_mean, frame_max = analyze_roi_from_h5_physical(
-                h5_filename=cfg["filename"],
-                load_h5data_path=config.path_to_save,
-                roi=cfg["roi"],
-                x_phys_range=cfg["x_phys_range"],
-                y_phys_range=cfg["y_phys_range"],
-            )
-
-            print(f"Max mean enhancement in ROI for {plane}: {frame_max[1]:.2f} at frame {frame_max[0]}")
-
-            # ---------- Max-frame plot ----------
-            plot_field_frame_from_h5_physical(
-                frame_index=int(frame_max[0]),
-                h5_filename=cfg["filename"],
-                load_h5data_path=config.path_to_save,
-                cmap="inferno",
-                transpose_xy=True,
-                IMG_CLOSE=config.IMG_CLOSE,
-                x_phys_range=cfg["x_phys_range"],
-                y_phys_range=cfg["y_phys_range"],
-                x_zoom=cfg["x_zoom"],
-                y_zoom=cfg["y_zoom"],
-                mask_left=0,
-                mask_right=0,
-                mask_bottom=0,
-                mask_top=0,
-                roi=cfg["roi"],
-                title=f"Field enhancement |E|²/|E0|² ({plane})",
-                xlabel=cfg["xlabel"],
-                ylabel=cfg["ylabel"],
-                save_path=config.animations_folder_path,
-                save_name=f"MAP_{plane}.png",
-            )
-
-            # ---------- Collect data for joint line plot ----------
-            line_xdata.append(frame_mean[:, 0])
-            line_ydata.append(frame_mean[:, 1])
-            line_labels.append(f"{plane}")
-
-        # ============================================================
-        # Joint line plot
-        # ============================================================
-        colors = cm2c(cm_inferno, 14)
-        multi_line_plotter_same_axes(
-            xdata_list=line_xdata,
-            ydata_list=line_ydata,
-            labels=line_labels,
-            colors=[colors[0], colors[5], colors[7], colors[9]],
-            linestyles=["-", "--", "-.", ":"],
-            grid=True,
-            xlabel="Time step",
-            ylabel="|E|²/|E0|²",
-            title="Mean |E|²/|E0|² in gap vs time",
-            legend=True,
-            save_path=config.animations_folder_path,
-            save_name="MEAN_ENHANCEMENT_ALL_PLANES.png",
-            IMG_CLOSE=config.IMG_CLOSE,
-        )
-    return 0
-
-def compute_T_R_A(
-    incident_flux,
-    tran_flux,
-    refl_flux,
-    flux_freqs,
-    save_path=None,
-    save_name="spectra_TRA.txt"
-):
-    """
-    Compute reflection (R), transmission (T), absorption (A)
-    and wavelength from Meep flux monitors.
-
-    Parameters
-    ----------
-    incident_flux : list or array
-        Flux through transmission monitor in empty simulation.
-
-    tran_flux : list or array
-        Flux through transmission monitor with structure.
-
-    refl_flux : list or array
-        Flux through reflection monitor with structure.
-
-    flux_freqs : list or array
-        Frequencies returned by mp.get_flux_freqs().
-
-    save_path : str or None
-        Directory where results will be saved.
-
-    save_name : str
-        Name of the output file.
-
-    Returns
-    -------
-    wavelength, R, T, A : numpy arrays
-    """
-    if not mp.am_master():
-        return
-
-    incident_flux = np.array(incident_flux)
-    tran_flux = np.array(tran_flux)
-    refl_flux = np.array(refl_flux)
-    flux_freqs = np.array(flux_freqs)
-
-    # -----------------------------------------
-    # wavelength
-    # -----------------------------------------
-    wavelength = 1.0 / flux_freqs
-
-    # -----------------------------------------
-    # R T A
-    # -----------------------------------------
-    R = -refl_flux / incident_flux
-    T = tran_flux / incident_flux
-    A = 1.0 - R - T
-
-    # -----------------------------------------
-    # CREATE TRA FOLDER
-    # -----------------------------------------
-    if save_path is not None:
-        tra_dir = os.path.join(save_path, "TRA")
-        os.makedirs(tra_dir, exist_ok=True)
-    else:
-        tra_dir = None
-
-    # -----------------------------------------
-    # SAVE DATA
-    # -----------------------------------------
-    if tra_dir is not None:
-
-        data = np.column_stack((wavelength, R, T, A))
-        header = "lambda  R  T  A"
-
-        np.savetxt(
-            os.path.join(tra_dir, save_name),
-            data,
-            header=header
-        )
-
-    # -----------------------------------------
-    # PLOT
-    # -----------------------------------------
-    multi_line_plotter_same_axes(
-        xdata_list=[wavelength, wavelength, wavelength],
-        ydata_list=[R, T, A],
-        labels=["R", "T", "A"],
-        colors=["blue", "red", "green"],
-        linestyles=["-", "--", "-."],
-        xlabel="Wavelength [μm]",
-        ylabel="Fraction",
-        title="Reflection, Transmission, Absorption Spectra",
-        legend=True,
-        save_path=tra_dir,
-        save_name="spectra_T_R_A.png",
-    )
-
-    return wavelength, R, T, A
-
-def make_scattering_box(
-    antenna,
-    config,
-    padding_perc=1,
-    extra_padding_nm=(0, 0, 0),  # (dx, dy, dz) in nm
-):
-    Lx, Ly, Lz = antenna.bounding_box()
-
-    # -----------------------------------------
-    # minimal padding from grid
-    # -----------------------------------------
-    lower_limit = (1 / config.resolution) * 2
-    check = padding_perc / 100 * min(Lx, Ly, Lz)
-
-    if check < lower_limit:
-        print(f"Warning: padding_perc {padding_perc:.2f}% too small\n")
-        padding_perc = lower_limit / min(Lx, Ly, Lz) * 100
-        print(f"Increased to {padding_perc:.2f}% for sufficient grid padding.\n")
-
-    Lx = Lx * (1 + padding_perc / 100)
-    Ly = Ly * (1 + padding_perc / 100)
-    Lz = Lz * (1 + padding_perc / 100)
-
-    # -----------------------------------------
-    # anizotropy correction
-    # -----------------------------------------
-    dx, dy, dz = extra_padding_nm
-
-    xm = 1000  # nm to μm
-
-    Lx += dx / xm
-    Ly += dy / xm
-    Lz += dz / xm
-
-    Lx = np.ceil(Lx * xm) / xm
-    Ly = np.ceil(Ly * xm) / xm
-    Lz = np.ceil(Lz * xm) / xm
-
-    print(
-        f"Scattering box dimensions:\n"
-        f"  Lx = {Lx*1000:.2f} nm\n"
-        f"  Ly = {Ly*1000:.2f} nm\n"
-        f"  Lz = {Lz*1000:.2f} nm\n"
-        f"(padding={padding_perc:.2f}%, extra={extra_padding_nm} nm)"
-    )
-
-    return Lx, Ly, Lz
-
-def compute_scattering(
-    scatt_cross_section,
-    intensity,
-    flux_freqs,
-    scatt_flux_faces,
-    scatt_flux_faces_empty,
-    save_path=None,
-    save_name="spectra_scattering.txt",
-    save_faces_name="scattering_faces.txt",
-    save_faces_empty_name="scattering_faces_empty.txt",
-):
-    """
-    Compute and save scattering results from Meep flux monitors.
-
-    Parameters
-    ----------
-    scatt_cross_section : array-like
-        Scattering cross-section (sigma_scatt).
-
-    intensity : array-like
-        Incident intensity (W/area), frequency dependent.
-
-    flux_freqs : array-like
-        Frequencies from mp.get_flux_freqs().
-
-    scatt_flux_faces : list of arrays
-        Flux through each face [x1, x2, y1, y2, z1, z2].
-
-    scatt_flux_faces_empty : list of arrays
-        Flux through each face in empty cell [x1, x2, y1, y2, z1, z2].
-
-    save_path : str or None
-        Directory where results will be saved.
-
-    save_name : str
-        Name of scattering spectrum file.
-
-    save_faces_name : str
-        Name of face flux output file.
-
-    save_faces_empty_name : str
-        Name of empty face flux output file.
-
-    Returns
-    -------
-    wavelength, scatt_cross_section : numpy arrays
-    """
-
-    if not mp.am_master():
-        return
-
-    # -----------------------------------------
-    # Convert to numpy
-    # -----------------------------------------
-    scatt_cross_section = np.array(scatt_cross_section)
-    intensity = np.array(intensity)
-    flux_freqs = np.array(flux_freqs)
-
-    scatt_flux_faces = [np.array(f) for f in scatt_flux_faces]
-    x1, x2, y1, y2, z1, z2 = scatt_flux_faces
-    ex1, ex2, ey1, ey2, ez1, ez2 = scatt_flux_faces_empty
-
-    # -----------------------------------------
-    # wavelength
-    # -----------------------------------------
-    wavelength = 1.0 / flux_freqs
-
-    # -----------------------------------------
-    # CREATE SCATTERING FOLDER
-    # -----------------------------------------
-    if save_path is not None:
-        scattering_dir = os.path.join(save_path, "scattering")
-        os.makedirs(scattering_dir, exist_ok=True)
-    else:
-        scattering_dir = None
-
-    # -----------------------------------------
-    # FILE 1: scattering spectrum
-    # -----------------------------------------
-    if scattering_dir is not None:
-
-        data_main = np.column_stack(
-            (wavelength, scatt_cross_section, intensity)
-        )
-
-        header_main = (
-            "# lambda(um)  sigma_scatt  intensity(W/um^2)\n"
-            "# sigma_scatt normalized by local incident intensity"
-        )
-
-        np.savetxt(
-            os.path.join(scattering_dir, save_name),
-            data_main,
-            header=header_main
-        )
-
-    # -----------------------------------------
-    # FILE 2: flux per face
-    # -----------------------------------------
-    if scattering_dir is not None:
-
-        data_faces = np.column_stack(
-            (flux_freqs, x1, x2, y1, y2, z1, z2)
-        )
-
-        header_faces = "# freq  x1  x2  y1  y2  z1  z2"
-
-        np.savetxt(
-            os.path.join(scattering_dir, save_faces_name),
-            data_faces,
-            header=header_faces
-        )
-
-    # -----------------------------------------
-    # FILE 3: z split
-    # -----------------------------------------
-    if scattering_dir is not None:
-
-        data_z = np.column_stack(
-            (flux_freqs, z1, z2)
-        )
-
-        header_z = "# freq  z_down(z1)  z_up(z2)"
-
-        np.savetxt(
-            os.path.join(scattering_dir, "scattering_z_split.txt"),
-            data_z,
-            header=header_z
-        )
-
-    # -----------------------------------------
-    # FILE 4: empty faces
-    # -----------------------------------------
-    if scattering_dir is not None:
-
-        data_faces_empty = np.column_stack(
-            (flux_freqs, ex1, ex2, ey1, ey2, ez1, ez2)
-        )
-
-        header_faces = "# freq  x1  x2  y1  y2  z1  z2"
-
-        np.savetxt(
-            os.path.join(scattering_dir, save_faces_empty_name),
-            data_faces_empty,
-            header=header_faces
-        )
-
-    # -----------------------------------------
-    # PLOTS
-    # -----------------------------------------
-    line_plotter(
-        wavelength,
-        scatt_cross_section,
-        xlabel="Wavelength [μm]",
-        ylabel="Scattering cross-section",
-        title="Scattering Spectrum",
-        save_path=scattering_dir,
-        save_name="spectra_scattering.png",
-    )
-
-    multi_line_plotter_same_axes(
-        xdata_list=[wavelength]*6,
-        ydata_list=[x1, x2, y1, y2, z1, z2],
-        labels=["x1", "x2", "y1", "y2", "z1", "z2"],
-        colors=["#149dff", "#14517c", "#ff7700", "#914300", "#5ec75e", "#205220"],
-        linestyles=["-", "-.", "-", "-.", "-", "-."],
-        xlabel="Wavelength [μm]",
-        ylabel="Scattering",
-        title="Scattering Spectrum",
-        legend=True,
-        save_path=scattering_dir,
-        save_name="spectra_scattering_each_face.png",
-    )
-
-    multi_line_plotter_same_axes(
-        xdata_list=[wavelength]*6,
-        ydata_list=[ex1, ex2, ey1, ey2, ez1, ez2],
-        labels=["x1", "x2", "y1", "y2", "z1", "z2"],
-        colors=["#149dff", "#14517c", "#ff7700", "#914300", "#5ec75e", "#205220"],
-        linestyles=["-", "-.", "-", "-.", "-", "-."],
-        xlabel="Wavelength [μm]",
-        ylabel="Scattering",
-        title="Scattering Spectrum for empty cell",
-        legend=True,
-        save_path=scattering_dir,
-        save_name="spectra_scattering_each_face_empty.png",
-    )
-
-    return wavelength, scatt_cross_section
-
-def compute_gap_spectrum(
-    gap_data,
-    z_points,
-    freqs,
-    save_path=None,
-):
-    if not mp.am_master():
-        return
-
-    freqs = np.array(freqs)
-    wavelength = 1.0 / freqs
-    z_points = np.array(z_points)
-
-    gap_dir = os.path.join(save_path, "gap_spec")
-    os.makedirs(gap_dir, exist_ok=True)
-
-    # =========================================
-    # SAVE FILES PER POINT
-    # =========================================
-    for zi, z in enumerate(z_points):
-
-        z_str = f"{z:.6f}".replace(".", "p")
-
-        for comp in ["Ex", "Ey", "Ez", "E2"]:
-
-            empty = gap_data[comp]["empty"][zi]
-            antenna = gap_data[comp]["antenna"][zi]
-            enh = gap_data[comp]["enh"][zi]
-
-            data = np.column_stack((
-                wavelength,
-                empty,
-                antenna,
-                enh
-            ))
-
-            header = "wavelength  empty(|E|^2)  antenna(|E|^2)  enhancement"
-
-            fname = os.path.join(
-                gap_dir,
-                f"{comp}_z_{z_str}.txt"
-            )
-
-            np.savetxt(fname, data, header=header)
-
-    # =========================================
-    # PLOTS
-    # =========================================
-    for comp in ["E2", "Ex", "Ey", "Ez"]:
-        plot_gap_component(
-            component_name=comp,
-            gap_data=gap_data,
-            z_points=z_points,
-            wavelength=wavelength,
-            save_path=gap_dir,
-        )
-
-def plot_gap_component(
-    component_name,
-    gap_data,
-    z_points,
-    wavelength,
-    save_path,
-):
-
-    comp_empty = gap_data[component_name]["empty"]
-    comp_ant = gap_data[component_name]["antenna"]
-    comp_enh = gap_data[component_name]["enh"]
-
-    # =========================================
-    # GENERATE COLORS FROM COLORMAP
-    # =========================================
-    cmap = plt.get_cmap("inferno")
-    n = len(z_points)
-    if n == 1:
-        colors = [cmap(0.5)]
-    else:
-        colors = [cmap(i / (n - 1)) for i in range(n)]
-
-    def make_plot(data, label_suffix, filename):
-
-        xdata_list = [wavelength for _ in range(n)]
-        ydata_list = [data[i] for i in range(n)]
-        labels = [f"z={z:.3f}" for z in z_points]
-
-        multi_line_plotter_same_axes(
-            xdata_list=xdata_list,
-            ydata_list=ydata_list,
-            labels=labels,
-            colors=colors,
-            xlabel="Wavelength [μm]",
-            ylabel=f"{component_name} {label_suffix}",
-            title=f"{component_name} {label_suffix} spectrum along gap",
-            legend=False,
-            save_path=save_path,
-            save_name=filename,
-        )
-
-    # --- EMPTY ---
-    make_plot(
-        comp_empty,
-        "|E|² (empty)",
-        f"{component_name}_empty_all_z.png"
-    )
-
-    # --- ANTENNA ---
-    make_plot(
-        comp_ant,
-        "|E|² (antenna)",
-        f"{component_name}_antenna_all_z.png"
-    )
-
-    # --- ENHANCEMENT ---
-    make_plot(
-        comp_enh,
-        "enhancement",
-        f"{component_name}_enh_all_z.png"
-    )
+#         enhancement_planes = [
+#             "xyplanar",
+#             "xyplanarTOP",
+#             "xzplanar",
+#             "yzplanar",
+#         ]
+
+#         # ---------- E FIELD ENHANCEMENT ----------
+#         if calc_E:
+#             for base_name in enhancement_planes:
+
+#                 enhancement_divided_by_maxes_arr(
+#                     [f"{base_name}_ex.h5", f"{base_name}_ey.h5", f"{base_name}_ez.h5"],
+#                     [f"{base_name}-empty_ex.h5", f"{base_name}-empty_ey.h5", f"{base_name}-empty_ez.h5"],
+#                     save_to=f"enhancement_{base_name}_e2.h5",
+#                     path=config.path_to_save,
+#                     out_dataset_name="enhancement",
+#                 )
+
+#         # ---------- H FIELD ENHANCEMENT ----------
+#         if calc_H:
+#             for base_name in enhancement_planes:
+
+#                 enhancement_divided_by_maxes_arr(
+#                     [f"{base_name}_hx.h5", f"{base_name}_hy.h5", f"{base_name}_hz.h5"],
+#                     [f"{base_name}-empty_hx.h5", f"{base_name}-empty_hy.h5", f"{base_name}-empty_hz.h5"],
+#                     save_to=f"enhancement_{base_name}_h2.h5",
+#                     path=config.path_to_save,
+#                     out_dataset_name="enhancement",
+#                 )
+#     return 0
 
 def compute_harminv(
     harminv_objects,
@@ -1929,3 +930,613 @@ def compute_harminv(
         save_name="harminv_error.png",
     )
     return all_data
+
+def run_structure(
+    sim,
+    structure_name,
+    planes,
+    config,
+    calc_E=True,
+    calc_H=False,
+    calc_DPWR=False,
+    TRL=False,
+    TRL_monitors=None,
+    scattering=False,
+    scattering_monitors=None,
+    dft_gap_spectrum=False,
+    dft_gap_monitors=None,
+    harminv=False,
+    harminv_objects=None,
+):
+    """
+    Run simulation and save all raw data to cache.
+
+    Parameters
+    ----------
+    structure_name : str
+        "empty", "substrate", "antenna", ...
+
+    Returns
+    -------
+    str
+        Path to cache directory.
+    """
+    cache_dir = os.path.join(
+        config.path_to_save,
+        "cache",
+        structure_name,
+    )
+
+    os.makedirs(cache_dir, exist_ok=True)
+
+    save_metadata(
+        cache_dir=cache_dir,
+        config=config,
+        structure_name=structure_name,
+        TRL_monitors=TRL_monitors,
+        scattering_monitors=scattering_monitors,
+        dft_gap_monitors=dft_gap_monitors,
+    )
+
+    log_system_usage(config.path_to_save, "save_cache_metadata")
+
+    if mp.am_master():
+        print(f"Running structure: {structure_name}")
+        append_time_to_file(
+            config,
+            prefix=f"Running structure {structure_name}: ",
+        )
+
+    # =====================================================
+    # HARMINV CALLBACKS
+    # =====================================================
+    if harminv and harminv_objects:
+        extra_run_functions = [
+            mp.after_time(config.harminv_t0, h)
+            for _, h in harminv_objects
+        ]
+    else:
+        extra_run_functions = None
+
+    # =====================================================
+    # MAIN SIMULATION
+    # =====================================================
+    log_system_usage(config.path_to_save, "before_collect")
+
+    sim = collect_fields_with_output(
+        sim,
+        volumes=planes,
+        delta_t=config.sim_time_step,
+        until=config.sim_time,
+        start_time=0,
+        path=cache_dir,
+        calc_E_fields=calc_E,
+        calc_H_fields=calc_H,
+        calc_Dpwr=calc_DPWR,
+        extra_run_functions=extra_run_functions,
+        config=config,
+    )
+
+    log_system_usage(config.path_to_save, "after_collect")
+
+    # =====================================================
+    # TRL
+    # =====================================================
+    if TRL and TRL_monitors:
+        trl_dir = os.path.join(cache_dir, "TRL")
+
+        for name, monitor in TRL_monitors["monitors"].items():
+            save_flux_monitor(
+                sim,
+                monitor,
+                name,
+                path=trl_dir,
+                subdirectory="TRL",
+            )
+
+    # =====================================================
+    # SCATTERING
+    # =====================================================
+    if scattering and scattering_monitors:
+        scattering_dir = os.path.join(cache_dir, "SCATTERING")
+
+        for name, monitor in scattering_monitors["monitors"].items():
+            save_flux_monitor(
+                sim,
+                monitor,
+                name,
+                path=scattering_dir,
+                subdirectory="SCATTERING",
+            )
+
+    # =====================================================
+    # GAP DFT
+    # =====================================================
+    if dft_gap_spectrum and dft_gap_monitors:
+        dft_dir = os.path.join(
+            cache_dir,
+            "GAP_DFT",
+        )
+
+        for name, monitor in dft_gap_monitors["monitors"].items():
+            save_gap_dft_monitor(
+                sim,
+                monitor,
+                name,
+                config,
+                dft_dir,
+            )
+
+    # =====================================================
+    # HARMINV
+    # =====================================================
+    if harminv and harminv_objects:
+        # harminv_dir = os.path.join( cache_dir, "HARMINV")
+
+        # os.makedirs(harminv_dir, exist_ok=True)
+
+        # save_harminv_raw(
+        #     harminv_objects,
+        #     harminv_dir,
+        # )
+        pass
+
+    if mp.am_master():
+        print(f"Finished structure: {structure_name}")
+
+    sim.reset_meep()
+
+    return cache_dir
+
+def run_or_load_structure(
+    sim,
+    cache_dir,
+    structure_name,
+    planes,
+    config,
+    calc_E=True,
+    calc_H=False,
+    calc_DPWR=False,
+    TRL_monitors=None,
+    scattering_monitors=None,
+    dft_gap_spectrum=False,
+    dft_gap_monitors=None,
+    harminv=False,
+    harminv_objects=None,
+):
+    """
+    Load existing cache or run simulation.
+
+    Parameters
+    ----------
+    sim : mp.Simulation or None
+
+    cache_dir : str or None
+        Existing cache directory. If not None, simulation is skipped.
+
+    structure_name : str
+        "empty", "substrate", "antenna", ...
+
+    Returns
+    -------
+    str
+        Path to structure cache.
+    """
+    # =====================================================
+    # LOAD CACHE
+    # =====================================================
+    if cache_dir is not None:
+        log_system_usage(
+            config.path_to_save,
+            f"{structure_name}_load_cache",
+        )
+        return cache_dir
+
+    # =====================================================
+    # NOTHING TO RUN
+    # =====================================================
+    if sim is None:
+        return None
+
+    log_system_usage(
+        config.path_to_save,
+        f"{structure_name}_start",
+    )
+
+    # =====================================================
+    # RUN SIMULATION
+    # =====================================================
+    cache_dir = run_structure(
+        sim=sim,
+        structure_name=structure_name,
+        planes=planes,
+        config=config,
+        calc_E=calc_E,
+        calc_H=calc_H,
+        calc_DPWR=calc_DPWR,
+        TRL=TRL_monitors is not None,
+        TRL_monitors=TRL_monitors,
+        scattering=scattering_monitors is not None,
+        scattering_monitors=scattering_monitors,
+        dft_gap_spectrum=dft_gap_spectrum,
+        dft_gap_monitors=dft_gap_monitors,
+        harminv=harminv,
+        harminv_objects=harminv_objects,
+    )
+
+    log_system_usage(
+        config.path_to_save,
+        f"{structure_name}_after_run_structure",
+    )
+
+    return cache_dir
+
+def compute_fields_2(
+    sim_empty=None,
+    empty_from_cache=None,
+
+    sim_substrate=None,
+    substrate_from_cache=None,
+
+    sim_antenna=None,
+    antenna_from_cache=None,
+
+    volumes=None,
+    config=None,
+
+    calc_E=True,
+    calc_H=False,
+    calc_DPWR=False,
+
+    TRL=True,
+    TRL_X_size=None,
+    TRL_Y_size=None,
+
+    scattering=False,
+    scattering_object=None,
+    scattering_padding_perc=10,
+    scattering_extra_padding_nm=(0, 0, 0),
+
+    dft_gap_spectrum=False,
+    dft_object=None,
+
+    harminv=False,
+    harminv_objects=None,
+
+    calc_enh=True,
+):
+    """
+    Run simulations (or load cache) and perform requested analyses.
+    """
+    # =====================================================
+    # PLANES
+    # =====================================================
+    planes = {
+        "xyplanar": volumes.volume["XY"],
+        "xyplanarTOP": volumes.volume["XY_TOP"],
+        "xzplanar": volumes.volume["XZ"],
+        "yzplanar": volumes.volume["YZ"],
+    }
+
+    # =====================================================
+    # EMPTY MONITORS
+    # =====================================================
+    empty_TRL = None
+    empty_scattering = None
+    empty_gap_dft = None
+
+    if sim_empty is not None:
+
+        if TRL:
+            empty_TRL = setup_TRL_monitors(
+                sim_empty,
+                config,
+                TRL_X_size,
+                TRL_Y_size,
+            )
+
+        if scattering:
+            empty_scattering = setup_scattering_monitors(
+                sim=sim_empty,
+                scattering_object=scattering_object,
+                config=config,
+                padding_perc=scattering_padding_perc,
+                extra_padding_nm=scattering_extra_padding_nm,
+            )
+
+        if dft_gap_spectrum:
+            empty_gap_dft = setup_gap_dft_monitors(
+                sim=sim_empty,
+                dft_object=dft_object,
+                config=config,
+            )
+
+    # =====================================================
+    # SUBSTRATE MONITORS
+    # =====================================================
+    substrate_TRL = None
+    substrate_scattering = None
+    substrate_gap_dft = None
+
+    if sim_substrate is not None:
+
+        if TRL:
+            substrate_TRL = setup_TRL_monitors(
+                sim_substrate,
+                config,
+                TRL_X_size,
+                TRL_Y_size,
+            )
+
+        if scattering:
+            substrate_scattering = setup_scattering_monitors(
+                sim=sim_substrate,
+                scattering_object=scattering_object,
+                config=config,
+                padding_perc=scattering_padding_perc,
+                extra_padding_nm=scattering_extra_padding_nm,
+            )
+
+        if dft_gap_spectrum:
+            substrate_gap_dft = setup_gap_dft_monitors(
+                sim=sim_substrate,
+                dft_object=dft_object,
+                config=config,
+            )
+
+    # =====================================================
+    # ANTENNA MONITORS
+    # =====================================================
+    antenna_TRL = None
+    antenna_scattering = None
+    antenna_gap_dft = None
+
+    if sim_antenna is not None:
+
+        if TRL:
+            antenna_TRL = setup_TRL_monitors(
+                sim_antenna,
+                config,
+                TRL_X_size,
+                TRL_Y_size,
+            )
+
+        if scattering:
+            antenna_scattering = setup_scattering_monitors(
+                sim=sim_antenna,
+                scattering_object=scattering_object,
+                config=config,
+                padding_perc=scattering_padding_perc,
+                extra_padding_nm=scattering_extra_padding_nm,
+            )
+
+        if dft_gap_spectrum:
+            antenna_gap_dft = setup_gap_dft_monitors(
+                sim=sim_antenna,
+                dft_object=dft_object,
+                config=config,
+            )
+
+    # =====================================================
+    # EMPTY
+    # =====================================================
+    empty_cache = run_or_load_structure(
+        sim=sim_empty,
+        cache_dir=empty_from_cache,
+        structure_name="empty",
+        planes=planes,
+        config=config,
+
+        calc_E=calc_E,
+        calc_H=calc_H,
+        calc_DPWR=calc_DPWR,
+
+        TRL_monitors=empty_TRL,
+        scattering_monitors=empty_scattering,
+
+        dft_gap_spectrum=dft_gap_spectrum,
+        dft_gap_monitors=empty_gap_dft,
+
+        harminv=False,
+    )
+
+    # =====================================================
+    # SUBSTRATE
+    # =====================================================
+    substrate_cache = run_or_load_structure(
+        sim=sim_substrate,
+        cache_dir=substrate_from_cache,
+        structure_name="substrate",
+        planes=planes,
+        config=config,
+
+        calc_E=calc_E,
+        calc_H=calc_H,
+        calc_DPWR=calc_DPWR,
+
+        TRL_monitors=substrate_TRL,
+        scattering_monitors=substrate_scattering,
+
+        dft_gap_spectrum=dft_gap_spectrum,
+        dft_gap_monitors=substrate_gap_dft,
+
+        harminv=harminv,
+        harminv_objects=harminv_objects,
+    )
+
+    # =====================================================
+    # ANTENNA
+    # =====================================================
+    antenna_cache = run_or_load_structure(
+        sim=sim_antenna,
+        cache_dir=antenna_from_cache,
+        structure_name="antenna",
+        planes=planes,
+        config=config,
+
+        calc_E=calc_E,
+        calc_H=calc_H,
+        calc_DPWR=calc_DPWR,
+
+        TRL_monitors=antenna_TRL,
+        scattering_monitors=antenna_scattering,
+
+        dft_gap_spectrum=dft_gap_spectrum,
+        dft_gap_monitors=antenna_gap_dft,
+
+        harminv=harminv,
+        harminv_objects=harminv_objects,
+    )
+
+    # =====================================================
+    # TRL
+    # =====================================================
+    if TRL:
+        log_system_usage(
+            config.path_to_save,
+            "TRL_start",
+        )
+
+        compute_TRL(
+            Nfreq = config.nfreq,
+            
+            empty_path=os.path.join(empty_cache, "TRL"),
+            
+            substrate_path=(
+                os.path.join(substrate_cache, "TRL")
+                if substrate_cache is not None else None
+            ),
+            
+            antenna_path=(
+                os.path.join(antenna_cache, "TRL")
+                if antenna_cache is not None else None
+            ),
+            
+            save_path=os.path.join(
+                config.path_to_save,
+                "TRL",
+            )
+        )
+
+        log_system_usage(
+            config.path_to_save,
+            "TRL_end",
+        )
+
+    # =====================================================
+    # SCATTERING
+    # =====================================================
+    if scattering:
+        log_system_usage(
+            config.path_to_save,
+            "SCATTERING_start",
+        )
+
+        compute_scattering(
+            Nfreq = config.nfreq,
+                        
+            empty_path=os.path.join(empty_cache, "SCATTERING"),
+            
+            substrate_path=(
+                os.path.join(substrate_cache, "SCATTERING")
+                if substrate_cache is not None else None
+            ),
+            
+            antenna_path=(
+                os.path.join(antenna_cache, "SCATTERING")
+                if antenna_cache is not None else None
+            ),
+            
+            save_path=os.path.join(
+                config.path_to_save,
+                "SCATTERING",
+            )
+        )
+        
+        log_system_usage(
+            config.path_to_save,
+            "SCATTERING_end",
+        )
+
+    # =====================================================
+    # GAP DFT
+    # =====================================================
+    if dft_gap_spectrum:
+        log_system_usage(
+            config.path_to_save,
+            "DFT_start",
+        )
+
+        compute_gap_dft(
+            empty_path=os.path.join(empty_cache, "GAP_DFT"),
+
+            substrate_path=(
+                os.path.join(substrate_cache, "GAP_DFT")
+                if substrate_cache is not None else None
+            ),
+            
+            antenna_path=(
+                os.path.join(antenna_cache, "GAP_DFT")
+                if antenna_cache is not None else None
+            ),
+            
+            save_path=os.path.join(
+                config.path_to_save,
+                "GAP_DFT",
+            )
+        )
+
+        log_system_usage(
+            config.path_to_save,
+            "DFT_end",
+        )
+
+    # =====================================================
+    # HARMINV
+    # =====================================================
+    if harminv:
+        log_system_usage(
+            config.path_to_save,
+            "HARMINV_start",
+        )
+
+        # compute_harminv(...)
+
+        log_system_usage(
+            config.path_to_save,
+            "HARMINV_end",
+        )
+
+    # =====================================================
+    # ENHANCEMENT
+    # =====================================================
+    if calc_enh:
+        log_system_usage(
+            config.path_to_save,
+            "ENHANCEMENT_start",
+        )
+        
+        enhancement_dir = os.path.join(
+            config.path_to_save,
+            "cache",
+            "enhancement",
+        )
+        compute_enhancement_maps(
+            empty_path=empty_cache,
+            substrate_path=substrate_cache,
+            antenna_path=antenna_cache,
+            save_path=enhancement_dir,
+        )
+
+        
+        log_system_usage(
+            config.path_to_save,
+            "ENHANCEMENT_stop",
+        )
+
+    # =====================================================
+    return {
+        "empty": empty_cache,
+        "substrate": substrate_cache,
+        "antenna": antenna_cache,
+    }
