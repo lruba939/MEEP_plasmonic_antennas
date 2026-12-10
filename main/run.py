@@ -174,6 +174,9 @@ def run():
         height=args.height,
         antenna_length=args.length,
         resolution=args.resolution,
+        substrate_length=args.substrate_length,
+        substrate_width=args.substrate_width,
+        substrate_thickness=args.substrate_thickness,
     )
 
 
