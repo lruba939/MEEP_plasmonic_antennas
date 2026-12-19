@@ -28,18 +28,20 @@ def bowtie_substrate_experiment(
     substrate_length=800,
     substrate_width=800,
     substrate_thickness=100,
+    pml_layer=350,
+    simtime=28000,
     ):
     # =====================================================
     config = SimulationConfig()
 
     config.resolution = resolution
-    config.sim_time = 28000 / xm
+    config.sim_time = simtime / xm
     config.sim_time_step = 100 / xm
 
     config.lambda0 = 660 / xm
     config.frequency_width = 1.0
 
-    config.pml = 350/xm
+    config.pml = pml_layer/xm
     pml_factor = 1.5
     
     gap = gap_size

@@ -129,6 +129,20 @@ def run():
         help="Thickness of substrate in nanometers."
     )
 
+    parser.add_argument(
+        "--pml",
+        type=int,
+        default=350,
+        help="Thickness of PML in nanometers."
+    )
+
+    parser.add_argument(
+        "--simtime",
+        type=float,
+        default=28000,
+        help="Simulation time."
+    )
+
     args = parser.parse_args()
 
     # =====================================================
@@ -177,6 +191,8 @@ def run():
         substrate_length=args.substrate_length,
         substrate_width=args.substrate_width,
         substrate_thickness=args.substrate_thickness,
+        pml_layer=args.pml,
+        simtime=args.simtime,
     )
 
 
